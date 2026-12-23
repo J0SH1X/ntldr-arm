@@ -87,9 +87,13 @@ STATIC VOID BuildArcDisks (LE *Head)
     CHAR8 *Name = AllocateZeroPool (64);
     AsciiSPrint (Name, 64, "multi(0)disk(0)rdisk(%u)", Idx);
     D->Signature = Sector[110]; D->CheckSum = (UINT32)(0 - Sum); D->ArcName = Name; D->ValidPartitionTable = (((UINT8 *)Sector)[510] == 0x55 && ((UINT8 *)Sector)[511] == 0xAA);
+    /* GPT: the kernel finds the boot disk by the disk GUID of the header in block 1 */
+    if (!EFI_ERROR (Bio->ReadBlocks (Bio, Bio->Media->MediaId, 1, 512, Sector)) && CompareMem (Sector, "EFI PART", 8) == 0) {
+      D->IsGpt = 1; CopyMem (D->GptSignature, (UINT8 *)Sector + 56, 16);
+    }
     LeInsertTail (Head, &D->ListEntry);
-    Print (L"  rdisk(%u): %lu blocks x %u  mbr-sig=0x%08x%s\n", Idx, Bio->Media->LastBlock + 1,
-           Bio->Media->BlockSize, D->Signature, Bio->Media->RemovableMedia ? L" (removable)" : L"");
+    Print (L"  rdisk(%u): %lu blocks x %u  %s mbr-sig=0x%08x%s\n", Idx, Bio->Media->LastBlock + 1,
+           Bio->Media->BlockSize, D->IsGpt ? L"GPT" : L"MBR", D->Signature, Bio->Media->RemovableMedia ? L" (removable)" : L"");
     Idx++;
   }
   FreePool (H);
