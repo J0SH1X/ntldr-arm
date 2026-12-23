@@ -330,6 +330,22 @@ STATIC EFI_STATUS NewPage (UINT32 **Out)
   SetMem ((VOID *)(UINTN)T, 4096, 0); *Out = (UINT32 *)(UINTN)T; return EFI_SUCCESS;
 }
 STATIC UINT32 gMapAttr = L2_PAGE_NORMAL;
+
+/* ---- machines: QEMU virt (Cortex-A15) and the HTC HD2 (QSD8250, Scorpion) ---- */
+STATIC BOOLEAN IsQsd8250 (VOID)
+{
+  UINT32 Midr;
+  __asm__ volatile ("mrc p15,0,%0,c0,c0,0" : "=r"(Midr));
+  return (Midr & 0xFF00FFF0u) == 0x510000F0u;       /* Qualcomm, part 0x00F */
+}
+
+/* What the kernel and the HAL may use of a descriptor as ordinary memory */
+STATIC BOOLEAN IsRam (EFI_MEMORY_DESCRIPTOR *E)
+{
+  if (E->Type == EfiMemoryMappedIO || E->Type == EfiMemoryMappedIOPortSpace) return FALSE;
+  if (IsQsd8250 ()) return E->Type != EfiReservedMemoryType;     /* modem, shared memory, log rings: uncached mappings only */
+  return E->PhysicalStart >= 0x40000000ull;
+}
 STATIC EFI_STATUS MapOne (UINT32 Va, UINT32 Pa)
 {
   UINT32 r = Va >> 22, *T;
@@ -351,11 +367,11 @@ STATIC EFI_STATUS BuildPageTables (VOID)
   gL1 = (UINT32 *)(UINTN)P; SetMem (gL1, 0x4000, 0);
   /* devices: only GIC/UART/RTC/virtio (0x08000000..0x0BFFFFFF). Everything below stays unmapped so that NULL
      dereferences fault instead of hitting the flash (a stray store there erased the firmware). */
-  for (UINT32 i = 0x080; i < 0x0C0; i++) gL1[i] = (i << 20) | L1_SECT_DEV;
+  if (!IsQsd8250 ()) for (UINT32 i = 0x080; i < 0x0C0; i++) gL1[i] = (i << 20) | L1_SECT_DEV;
   {
     /* identity-map only the RAM that actually exists, so the rest of 1..2 GB (user VAs such as 0x7C900000 and
        0x7FFE0000) is free for the system process */
-    UINTN Sz = 0, Key, Ds; UINT32 Ver, Top = 0x400;
+    UINTN Sz = 0, Key, Ds; UINT32 Ver;
     gBS->GetMemoryMap (&Sz, NULL, &Key, &Ds, &Ver);
     Sz += 8 * Ds;
     EFI_MEMORY_DESCRIPTOR *M = AllocatePool (Sz);
@@ -363,13 +379,12 @@ STATIC EFI_STATUS BuildPageTables (VOID)
       for (UINT8 *P = (UINT8 *)M; P < (UINT8 *)M + Sz; P += Ds) {
         EFI_MEMORY_DESCRIPTOR *E = (EFI_MEMORY_DESCRIPTOR *)P;
         UINT64 End = E->PhysicalStart + E->NumberOfPages * 4096;
-        if (E->Type == EfiMemoryMappedIO || E->Type == EfiMemoryMappedIOPortSpace || E->PhysicalStart < 0x40000000ull) continue;
+        if (!IsRam (E)) continue;
         if (End > 0x80000000ull) End = 0x80000000ull;
-        if ((UINT32)(End >> 20) + 1 > Top) Top = (UINT32)((End + 0xFFFFF) >> 20);
+        for (UINT32 i = (UINT32)(E->PhysicalStart >> 20); i < (UINT32)((End + 0xFFFFF) >> 20); i++) gL1[i] = (i << 20) | L1_SECT_NORMAL;
       }
     }
     if (M) FreePool (M);
-    for (UINT32 i = 0x400; i < Top && i < 0x800; i++) gL1[i] = (i << 20) | L1_SECT_NORMAL;
   }
   if (EFI_ERROR (NewPage (&gPde))) return EFI_OUT_OF_RESOURCES;
   for (UINTN m = 0; m < gMapCount; m++)
@@ -382,10 +397,10 @@ STATIC EFI_STATUS BuildPageTables (VOID)
   }
   {
     /* HAL device window (HAL_VA_START 0xFFC00000): GICD, GICC, PL011, PL031 at fixed kernel VAs so that they stay
-       reachable from every process (the identity map only exists in the boot/system L1) */
+       reachable from every process (the identity map only exists in the boot/system L1). HALQSD.DLL maps its own. */
     static const UINT32 Dev[4] = { 0x08000000u, 0x08010000u, 0x09000000u, 0x09010000u };
     gMapAttr = (3u << 4) | (1u << 2) | 2u | 1u;
-    for (UINT32 i = 0; i < 4; i++) if (EFI_ERROR (MapOne (0xFFC00000u + i * 0x1000, Dev[i]))) return EFI_OUT_OF_RESOURCES;
+    for (UINT32 i = 0; i < 4 && !IsQsd8250 (); i++) if (EFI_ERROR (MapOne (0xFFC00000u + i * 0x1000, Dev[i]))) return EFI_OUT_OF_RESOURCES;
     gMapAttr = L2_PAGE_NORMAL;
   }
   /* self map: PDE page is the PTE page of the PTE area (region 0x300) */
@@ -394,12 +409,45 @@ STATIC EFI_STATUS BuildPageTables (VOID)
   return EFI_SUCCESS;
 }
 
+/* Clean and invalidate the data caches by set and way, all levels up to the point of coherency */
+STATIC VOID FlushDataCaches (VOID)
+{
+  UINT32 Clidr, Ccsidr;
+  __asm__ volatile ("dmb sy\n mrc p15,1,%0,c0,c0,1" : "=r"(Clidr) :: "memory");
+  for (UINT32 l = 0; l < ((Clidr >> 24) & 7); l++) {
+    if (((Clidr >> (l * 3)) & 7) < 2) continue;                /* no data cache at this level */
+    __asm__ volatile ("mcr p15,2,%1,c0,c0,0\n isb\n mrc p15,1,%0,c0,c0,0" : "=r"(Ccsidr) : "r"(l << 1));
+    UINT32 Line = (Ccsidr & 7) + 4, Ways = (Ccsidr >> 3) & 0x3FF, Sets = (Ccsidr >> 13) & 0x7FFF;
+    UINT32 WayShift = Ways ? (UINT32)__builtin_clz (Ways) : 0;
+    for (UINT32 w = 0; w <= Ways; w++)
+      for (UINT32 st = 0; st <= Sets; st++)
+        __asm__ volatile ("mcr p15,0,%0,c7,c14,2" :: "r"((w << WayShift) | (st << Line) | (l << 1)) : "memory");   /* DCCISW */
+  }
+  __asm__ volatile ("mcr p15,2,%0,c0,c0,0\n dsb sy\n isb" :: "r"(0) : "memory");
+}
+
+/* The Scorpion's table walker does not see the L1 data cache, and NT does not clean its page tables. So cacheable memory is
+ * write-through there: TEX remap keeps NT's attributes and gives them another meaning (n = TEX[0]:C:B; 0 strongly ordered,
+ * 1 device, 4 non-cacheable, the others write-through). */
+STATIC VOID MakeMemoryWriteThrough (VOID)
+{
+  UINT32 Sctlr;
+  __asm__ volatile ("mcr p15,0,%0,c10,c2,0\n mcr p15,0,%1,c10,c2,1\n isb" :: "r"(0x000BAAA4u), "r"(0xA0A0A0A0u) : "memory");
+  __asm__ volatile ("mrc p15,0,%0,c1,c0,0" : "=r"(Sctlr));
+  Sctlr = (Sctlr | (1u << 28)) & ~(1u << 29);                  /* TRE on, AFE off */
+  __asm__ volatile ("mcr p15,0,%0,c1,c0,0\n isb" :: "r"(Sctlr) : "memory");
+}
+
 STATIC VOID InstallPageTables (VOID)
 {
+  __asm__ volatile ("cpsid if" ::: "memory");
+  FlushDataCaches ();
+  if (IsQsd8250 ()) MakeMemoryWriteThrough ();
   UINT32 Ttbr = (UINT32)(UINTN)gL1 | 0x4A;      /* inner/outer write-back */
   __asm__ volatile (
     "dsb\n mcr p15,0,%0,c2,c0,0\n mcr p15,0,%1,c2,c0,2\n mcr p15,0,%2,c3,c0,0\n"
-    "mcr p15,0,%1,c8,c7,0\n mcr p15,0,%1,c7,c5,0\n dsb\n isb\n" :: "r"(Ttbr), "r"(0), "r"(1) : "memory");
+    "mcr p15,0,%1,c13,c0,1\n isb\n mcr p15,0,%1,c8,c7,0\n mcr p15,0,%1,c7,c5,0\n mcr p15,0,%1,c7,c5,6\n dsb\n isb\n" :: "r"(Ttbr), "r"(0), "r"(1) : "memory");
+  FlushDataCaches ();
 }
 
 /* ---- memory descriptors (replaces INT 15h/E820) ---- */
@@ -540,7 +588,11 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
   CONST CHAR16 *Fixed[2] = { Tmp, NULL };
   CHAR16 HalPath[192]; UnicodeSPrint (HalPath, sizeof HalPath, L"%s\\HAL.DLL", Sys32); Fixed[1] = HalPath;
   for (UINTN i = 0; i < 2; i++) {
-    S = ReadFile ((CHAR16 *)Fixed[i], &Buf, &Size);
+    if (i == 1 && IsQsd8250 ()) {                    /* the machine's HAL, under the name everything imports */
+      CHAR16 Own[192]; UnicodeSPrint (Own, sizeof Own, L"%s\\HALQSD.DLL", Sys32);
+      Print (L"  Qualcomm QSD8250: %s\n", Own);
+      S = ReadFile (Own, &Buf, &Size);
+    } else S = ReadFile ((CHAR16 *)Fixed[i], &Buf, &Size);
     if (EFI_ERROR (S)) { Print (L"  %s: %r\n", Fixed[i], S); return S; }
     E = AllocateZeroPool (sizeof *E);
     Print (L"  %s\n", Fixed[i]);
