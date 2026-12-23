@@ -1,0 +1,631 @@
+/*
+ * NtLdrArm - UEFI replacement for NTLDR/osloader on ARM32.
+ *
+ *  - memory map      -> NT memory descriptors            (replaces INT 15h E820)
+ *  - BlockIo / FS    -> ARC-style disk info + file read  (replaces INT 13h + ArcOpen/ArcRead)
+ *  - GOP             -> linear framebuffer for boot video (replaces INT 10h)
+ *  - PE loader       -> map + relocate ntoskrnl           (lib/peldr.c)
+ *  - LOADER_PARAMETER_BLOCK (arc.h:2079), ExitBootServices, jump to KiSystemStartup
+ */
+#include <Uefi.h>
+#include <Library/UefiLib.h>
+#include <Library/UefiBootServicesTableLib.h>
+#include <Library/MemoryAllocationLib.h>
+#include <Library/BaseMemoryLib.h>
+#include <Library/PrintLib.h>
+#include <Protocol/SimpleFileSystem.h>
+#include <Protocol/LoadedImage.h>
+#include <Protocol/BlockIo.h>
+#include <Protocol/GraphicsOutput.h>
+#include <Guid/FileInfo.h>
+#include <IndustryStandard/PeImage.h>
+#include "Hive.h"
+
+/* ---- NT structures (32-bit layout, matches public/internal/base/inc/arc.h) ---- */
+typedef struct _LE { struct _LE *Flink, *Blink; } LE;
+STATIC VOID LeInit (LE *H) { H->Flink = H->Blink = H; }
+STATIC VOID LeInsertTail (LE *H, LE *E) { E->Flink = H; E->Blink = H->Blink; H->Blink->Flink = E; H->Blink = E; }
+
+typedef enum { LoaderExceptionBlock, LoaderSystemBlock, LoaderFree, LoaderBad, LoaderLoadedProgram,
+               LoaderFirmwareTemporary, LoaderFirmwarePermanent, LoaderOsloaderHeap, LoaderOsloaderStack,
+               LoaderSystemCode, LoaderHalCode, LoaderBootDriver,
+               LoaderConsoleInDriver, LoaderConsoleOutDriver, LoaderStartupDpcStack, LoaderStartupKernelStack, LoaderStartupPanicStack,
+               LoaderStartupPcrPage, LoaderStartupPdrPage, LoaderRegistryData, LoaderMemoryData, LoaderNlsData } NT_MEM_TYPE;
+typedef struct { LE ListEntry; UINT32 MemoryType, BasePage, PageCount; } NT_MDL;
+
+typedef struct { UINT16 Length, MaximumLength; UINT32 Buffer; } NT_USTR;
+typedef struct { LE InLoadOrderLinks; UINT32 ExceptionTable, ExceptionTableSize, GpValue, NonPagedDebugInfo; UINT32 DllBase, EntryPoint, SizeOfImage; NT_USTR FullDllName, BaseDllName; UINT32 Flags; UINT16 LoadCount, Unused5; UINT32 SectionPointer, CheckSum, LoadedImports, PatchInformation; UINT32 PhysBase; } NT_LDR_ENTRY;
+
+typedef struct { LE Link; NT_USTR FilePath, RegistryPath; NT_LDR_ENTRY *LdrEntry; } NT_BOOT_DRIVER;
+typedef struct { VOID *Ansi, *Oem, *UnicodeCase; UINT32 AnsiLen, OemLen, CaseLen; } NT_NLS;
+typedef struct { UINT32 FbBase, Width, Height, Stride; } NT_BOOTVID_EXT;   /* our Extension block */
+typedef struct { LE ListEntry; UINT32 Signature; CHAR8 *ArcName; UINT32 CheckSum; UINT8 ValidPartitionTable, xInt13, IsGpt, Reserved; UINT8 GptSignature[16]; } NT_ARC_DISK;
+
+typedef struct {
+  LE LoadOrderListHead, MemoryDescriptorListHead, BootDriverListHead;
+  UINT32 KernelStack, Prcb, Process, Thread, RegistryLength;
+  VOID *RegistryBase, *ConfigurationRoot;
+  CHAR8 *ArcBootDeviceName, *ArcHalDeviceName, *NtBootPathName, *NtHalPathName, *LoadOptions;
+  VOID *NlsData, *ArcDiskInformation, *OemFontFile, *SetupLoaderBlock, *Extension;
+  UINT32 Magic;
+} NT_LPB;
+#define LPB_MAGIC 0x4E54424C  /* 'NTBL' */
+
+/* ---- file + disk layer (ArcOpen/ArcRead equivalents) ---- */
+STATIC EFI_FILE_PROTOCOL *gRoot;
+volatile UINT32 gWaitForDebugger = 1;   /* cleared by the debugger */
+
+STATIC EFI_STATUS ReadFile (CHAR16 *Path, VOID **Buf, UINTN *Size)
+{
+  EFI_FILE_PROTOCOL *F; UINT8 Info[256]; UINTN InfoSz = sizeof Info;
+  EFI_STATUS S = gRoot->Open (gRoot, &F, Path, EFI_FILE_MODE_READ, 0);
+  if (EFI_ERROR (S)) return S;
+  S = F->GetInfo (F, &gEfiFileInfoGuid, &InfoSz, Info);
+  if (EFI_ERROR (S)) { F->Close (F); return S; }
+  *Size = (UINTN)((EFI_FILE_INFO *)Info)->FileSize;
+  *Buf = AllocatePages (EFI_SIZE_TO_PAGES (*Size));
+  if (*Buf == NULL) { F->Close (F); return EFI_OUT_OF_RESOURCES; }
+  S = F->Read (F, Size, *Buf);
+  F->Close (F);
+  return S;
+}
+
+/* ARC disk information: MBR signature + checksum of every physical disk */
+STATIC VOID BuildArcDisks (LE *Head)
+{
+  EFI_HANDLE *H; UINTN N = 0, Idx = 0;
+  LeInit (Head);
+  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &N, &H))) return;
+  for (UINTN i = 0; i < N; i++) {
+    EFI_BLOCK_IO_PROTOCOL *Bio;
+    if (EFI_ERROR (gBS->HandleProtocol (H[i], &gEfiBlockIoProtocolGuid, (VOID **)&Bio))) continue;
+    if (Bio->Media->LogicalPartition || !Bio->Media->MediaPresent) continue;
+    UINT32 Sector[128];
+    if (EFI_ERROR (Bio->ReadBlocks (Bio, Bio->Media->MediaId, 0, 512, Sector))) continue;
+    UINT32 Sum = 0; for (UINTN k = 0; k < 128; k++) Sum += Sector[k];
+    NT_ARC_DISK *D = AllocateZeroPool (sizeof *D);
+    CHAR8 *Name = AllocateZeroPool (64);
+    AsciiSPrint (Name, 64, "multi(0)disk(0)rdisk(%u)", Idx);
+    D->Signature = Sector[110]; D->CheckSum = (UINT32)(0 - Sum); D->ArcName = Name; D->ValidPartitionTable = (((UINT8 *)Sector)[510] == 0x55 && ((UINT8 *)Sector)[511] == 0xAA);
+    LeInsertTail (Head, &D->ListEntry);
+    Print (L"  rdisk(%u): %lu blocks x %u  mbr-sig=0x%08x%s\n", Idx, Bio->Media->LastBlock + 1,
+           Bio->Media->BlockSize, D->Signature, Bio->Media->RemovableMedia ? L" (removable)" : L"");
+    Idx++;
+  }
+  FreePool (H);
+}
+
+/* ---- boot video (replaces INT 10h) ---- */
+STATIC VOID InitBootVideo (NT_BOOTVID_EXT *E)
+{
+  EFI_GRAPHICS_OUTPUT_PROTOCOL *G;
+  SetMem (E, sizeof *E, 0);
+  if (EFI_ERROR (gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&G))) { Print (L"  no GOP\n"); return; }
+  E->FbBase = (UINT32)G->Mode->FrameBufferBase;
+  E->Width = G->Mode->Info->HorizontalResolution; E->Height = G->Mode->Info->VerticalResolution;
+  E->Stride = G->Mode->Info->PixelsPerScanLine * 4;
+  Print (L"  GOP fb=0x%08x %ux%u stride=%u\n", E->FbBase, E->Width, E->Height, E->Stride);
+}
+
+/* ---- PE loader (lib/peldr.c: BlLoadImageEx + relocations) ---- */
+#define IMM16(a,b) ((((a)&0xF)<<12) | ((((a)>>10)&1)<<11) | ((((b)>>12)&7)<<8) | ((b)&0xFF))
+#define PUT(w0,w1,v) do { (w0) = (UINT16)(((w0) & 0xFBF0) | (((v)>>12)&0xF) | ((((v)>>11)&1)<<10)); \
+                          (w1) = (UINT16)(((w1) & 0x8F00) | ((((v)>>8)&7)<<12) | ((v)&0xFF)); } while (0)
+
+#define MAX_MAPS 64
+STATIC struct { UINT32 Va, Pa, Pages; } gMaps[MAX_MAPS];
+STATIC UINTN gMapCount;
+STATIC UINT32 gNextVa = 0x90000000;
+
+STATIC BOOLEAN VaFree (UINT32 Va, UINT32 Pages)
+{
+  if (Va < 0x80000000) return FALSE;                       /* kernel space only */
+  for (UINTN i = 0; i < gMapCount; i++)
+    if (Va < gMaps[i].Va + gMaps[i].Pages * 4096 && gMaps[i].Va < Va + Pages * 4096) return FALSE;
+  return TRUE;
+}
+
+STATIC EFI_STATUS LoadPe (VOID *File, UINTN FileSize, NT_LDR_ENTRY *Out)
+{
+  EFI_IMAGE_DOS_HEADER *Dos = File;
+  if (FileSize < sizeof *Dos || Dos->e_magic != EFI_IMAGE_DOS_SIGNATURE) return EFI_LOAD_ERROR;
+  EFI_IMAGE_NT_HEADERS32 *Nt = (VOID *)((UINT8 *)File + Dos->e_lfanew);
+  if (Nt->Signature != EFI_IMAGE_NT_SIGNATURE) return EFI_LOAD_ERROR;
+  if (Nt->FileHeader.Machine != 0x01C4) { Print (L"  machine 0x%x is not ARMNT\n", Nt->FileHeader.Machine); return EFI_UNSUPPORTED; }
+  if (gMapCount >= MAX_MAPS) return EFI_OUT_OF_RESOURCES;
+  UINT32 Size = Nt->OptionalHeader.SizeOfImage, Pref = Nt->OptionalHeader.ImageBase;
+  UINTN Pages = EFI_SIZE_TO_PAGES (Size);
+  EFI_PHYSICAL_ADDRESS Base = 0xFFFFFFFF;                  /* any physical page; the image is mapped at its virtual base */
+  EFI_STATUS S = gBS->AllocatePages (AllocateMaxAddress, EfiLoaderCode, Pages, &Base);
+  if (EFI_ERROR (S)) return S;
+  UINT32 Va = Pref;
+  if (!VaFree (Va, (UINT32)Pages)) { Va = gNextVa; gNextVa += ((UINT32)Pages + 16) * 4096; }
+  UINT8 *Img = (UINT8 *)(UINTN)Base;
+  SetMem (Img, Pages * 4096, 0);
+  CopyMem (Img, File, Nt->OptionalHeader.SizeOfHeaders);
+  EFI_IMAGE_SECTION_HEADER *Sec = (VOID *)((UINT8 *)&Nt->OptionalHeader + Nt->FileHeader.SizeOfOptionalHeader);
+  for (UINTN i = 0; i < Nt->FileHeader.NumberOfSections; i++)
+    CopyMem (Img + Sec[i].VirtualAddress, (UINT8 *)File + Sec[i].PointerToRawData,
+             Sec[i].SizeOfRawData < Sec[i].Misc.VirtualSize ? Sec[i].SizeOfRawData : Sec[i].Misc.VirtualSize);
+
+  INT32 Delta = (INT32)(Va - Pref);
+  UINTN Applied = 0;
+  if (Delta != 0) {
+    EFI_IMAGE_DATA_DIRECTORY *Rd = &Nt->OptionalHeader.DataDirectory[EFI_IMAGE_DIRECTORY_ENTRY_BASERELOC];
+    if (Rd->Size == 0) { Print (L"  image needs relocation but has none\n"); return EFI_LOAD_ERROR; }
+    UINT8 *P = Img + Rd->VirtualAddress, *End = P + Rd->Size;
+    while (P < End) {
+      EFI_IMAGE_BASE_RELOCATION *B = (VOID *)P; UINT16 *E = (UINT16 *)(B + 1);
+      UINTN Cnt = (B->SizeOfBlock - sizeof *B) / 2;
+      for (UINTN k = 0; k < Cnt; k++) {
+        UINT16 Type = E[k] >> 12, Off = E[k] & 0xFFF; UINT8 *T = Img + B->VirtualAddress + Off;
+        if (Type == 3) { *(UINT32 *)T += Delta; Applied++; }                       /* HIGHLOW */
+        else if (Type == 7) {                                                        /* ARM Thumb MOV32 (movw/movt pair) */
+          UINT16 *I = (UINT16 *)T;
+          UINT32 V = IMM16 (I[0], I[1]) | ((UINT32)IMM16 (I[2], I[3]) << 16);
+          V += Delta;
+          UINT32 Lo = V & 0xFFFF, Hi = V >> 16;
+          PUT (I[0], I[1], Lo); PUT (I[2], I[3], Hi); Applied++;
+        }
+      }
+      P += B->SizeOfBlock;
+    }
+  }
+  gMaps[gMapCount].Va = Va; gMaps[gMapCount].Pa = (UINT32)Base; gMaps[gMapCount].Pages = (UINT32)Pages; gMapCount++;
+  Print (L"  VA 0x%08x -> PA 0x%08x (%u pages)%s, entry=0x%08x\n", Va, (UINT32)Base, (UINT32)Pages,
+         Delta ? L" relocated" : L" at preferred base", Va + Nt->OptionalHeader.AddressOfEntryPoint);
+  Out->DllBase = Va; Out->PhysBase = (UINT32)Base; Out->SizeOfImage = Size;
+  Out->EntryPoint = Va + Nt->OptionalHeader.AddressOfEntryPoint;
+  return EFI_SUCCESS;
+}
+
+
+/* ---- loaded-module table + string helpers ---- */
+#define MAX_MODS 32
+STATIC struct { NT_LDR_ENTRY *E; CHAR8 Name[48]; } gMods[MAX_MODS];
+STATIC UINTN gModCount;
+
+STATIC NT_USTR MakeUstr (CONST CHAR16 *S)
+{
+  NT_USTR U; UINTN L = StrLen (S); CHAR16 *B = AllocateZeroPool ((L + 1) * 2); CopyMem (B, S, L * 2);
+  U.Length = (UINT16)(L * 2); U.MaximumLength = (UINT16)(L * 2 + 2); U.Buffer = (UINT32)(UINTN)B; return U;
+}
+STATIC VOID ToAscii (CONST CHAR16 *S, CHAR8 *D, UINTN Max) { UINTN i = 0; for (; S[i] && i + 1 < Max; i++) D[i] = (CHAR8)S[i]; D[i] = 0; }
+STATIC CONST CHAR16 *BaseName (CONST CHAR16 *P) { CONST CHAR16 *B = P; for (; *P; P++) if (*P == L'\\') B = P + 1; return B; }
+
+typedef struct { UINT32 OrigFirstThunk, TimeDateStamp, ForwarderChain, Name, FirstThunk; } PE_IMPDESC;
+typedef struct { UINT32 Characteristics, TimeDateStamp; UINT16 Major, Minor; UINT32 Name, Base, NumFuncs, NumNames, AddrFuncs, AddrNames, AddrOrds; } PE_EXPDIR;
+
+STATIC UINT32 FindExport (NT_LDR_ENTRY *M, CONST CHAR8 *Name, UINT32 Ordinal)
+{
+  UINT8 *B = (UINT8 *)(UINTN)M->PhysBase;
+  EFI_IMAGE_DOS_HEADER *D = (VOID *)B; EFI_IMAGE_NT_HEADERS32 *N = (VOID *)(B + D->e_lfanew);
+  EFI_IMAGE_DATA_DIRECTORY *Dd = &N->OptionalHeader.DataDirectory[EFI_IMAGE_DIRECTORY_ENTRY_EXPORT];
+  if (Dd->Size == 0) return 0;
+  PE_EXPDIR *X = (VOID *)(B + Dd->VirtualAddress);
+  UINT32 *F = (VOID *)(B + X->AddrFuncs), *Nm = (VOID *)(B + X->AddrNames); UINT16 *O = (VOID *)(B + X->AddrOrds);
+  if (Name == NULL) return (Ordinal - X->Base < X->NumFuncs) ? M->DllBase + F[Ordinal - X->Base] : 0;
+  for (UINT32 i = 0; i < X->NumNames; i++)
+    if (AsciiStrCmp ((CHAR8 *)(B + Nm[i]), Name) == 0) return M->DllBase + F[O[i]];
+  return 0;
+}
+
+/* BlScanImportDescriptorTable equivalent: bind every import thunk to an export of an already loaded module */
+STATIC UINTN ResolveImports (NT_LDR_ENTRY *M, CONST CHAR8 *Who)
+{
+  UINT8 *B = (UINT8 *)(UINTN)M->PhysBase; UINTN Missing = 0, Bound = 0;
+  EFI_IMAGE_DOS_HEADER *D = (VOID *)B; EFI_IMAGE_NT_HEADERS32 *N = (VOID *)(B + D->e_lfanew);
+  EFI_IMAGE_DATA_DIRECTORY *Dd = &N->OptionalHeader.DataDirectory[EFI_IMAGE_DIRECTORY_ENTRY_IMPORT];
+  if (Dd->Size == 0) return 0;
+  for (PE_IMPDESC *I = (VOID *)(B + Dd->VirtualAddress); I->Name; I++) {
+    CHAR8 *Dll = (CHAR8 *)(B + I->Name); NT_LDR_ENTRY *Src = NULL;
+    for (UINTN k = 0; k < gModCount; k++) if (AsciiStriCmp (gMods[k].Name, Dll) == 0) Src = gMods[k].E;
+    UINT32 *T = (VOID *)(B + (I->OrigFirstThunk ? I->OrigFirstThunk : I->FirstThunk)), *Iat = (VOID *)(B + I->FirstThunk);
+    for (; *T; T++, Iat++) {
+      UINT32 A = 0;
+      if (Src) A = (*T & 0x80000000) ? FindExport (Src, NULL, *T & 0xFFFF) : FindExport (Src, (CHAR8 *)(B + (*T & 0x7FFFFFFF) + 2), 0);
+      if (A) { *Iat = A; Bound++; } else { Missing++; Print (L"    %a: unresolved import from %a\n", Who, Dll); }
+    }
+  }
+  Print (L"  %a: %u imports bound, %u missing\n", Who, Bound, Missing);
+  return Missing;
+}
+
+/* enumerate *.sys in a directory (boot-start driver discovery; hive-driven list comes later) */
+STATIC UINTN ListDir (CHAR16 *Dir, CHAR16 Names[][64], UINTN Max)
+{
+  EFI_FILE_PROTOCOL *F; UINTN n = 0; UINT8 Info[512];
+  if (EFI_ERROR (gRoot->Open (gRoot, &F, Dir, EFI_FILE_MODE_READ, 0))) return 0;
+  for (;;) {
+    UINTN Sz = sizeof Info;
+    if (EFI_ERROR (F->Read (F, &Sz, Info)) || Sz == 0) break;
+    EFI_FILE_INFO *I = (VOID *)Info; UINTN L = StrLen (I->FileName);
+    if (I->Attribute & EFI_FILE_DIRECTORY) continue;
+    if (L > 4 && StrCmp (I->FileName + L - 4, L".SYS") == 0 && L < 63 && n < Max) { StrCpyS (Names[n], 64, I->FileName); n++; }
+  }
+  F->Close (F);
+  return n;
+}
+
+/* BOOT.INI: first [operating systems] line -> ARC device, NT path, options */
+STATIC CHAR8 *Dup2 (CONST CHAR8 *S, UINTN L) { CHAR8 *R = AllocateZeroPool (L + 1); CopyMem (R, S, L); return R; }
+
+STATIC VOID ParseBootIni (CHAR8 **Dev, CHAR8 **Path, CHAR8 **Opts, CHAR8 **Title)
+{
+  VOID *Buf; UINTN Size;
+  *Dev = "multi(0)disk(0)rdisk(0)partition(1)"; *Path = "\\WINDOWS"; *Opts = "/FASTDETECT"; *Title = "Windows (default)";
+  if (EFI_ERROR (ReadFile (L"\\BOOT.INI", &Buf, &Size))) { Print (L"  no BOOT.INI, using defaults\n"); return; }
+  CHAR8 *T = AllocateZeroPool (Size + 1); CopyMem (T, Buf, Size);
+  CHAR8 *P = AsciiStrStr (T, "[operating systems]"); if (P == NULL) return;
+  P += 19; while (*P == '\r' || *P == '\n') P++;
+  CHAR8 *Eol = P; while (*Eol && *Eol != '\r' && *Eol != '\n') Eol++; *Eol = 0;
+  CHAR8 *Bs = AsciiStrStr (P, "\\"); CHAR8 *Eq = AsciiStrStr (P, "=\"");
+  if (Bs == NULL || Eq == NULL) return;
+  *Dev = Dup2 (P, Bs - P); *Path = Dup2 (Bs, Eq - Bs);
+  CHAR8 *Q1 = Eq + 2, *Q2 = Q1; while (*Q2 && *Q2 != '"') Q2++;
+  *Title = Dup2 (Q1, Q2 - Q1); if (*Q2) { Q2++; while (*Q2 == ' ') Q2++; *Opts = Dup2 (Q2, AsciiStrLen (Q2)); }
+}
+
+
+/* ---- boot-start driver list from the SYSTEM hive (BlLoadBootDrivers input) ---- */
+typedef struct { CHAR8 Name[64]; CHAR8 Image[192]; UINT32 Group, Tag; } BOOT_SVC;
+
+STATIC UINTN HiveBootDrivers (VOID *Buf, UINTN Size, BOOT_SVC *Out, UINTN Max)
+{
+  HIVE H; UINT32 Sel, Cur = 1, T, L; UINT8 *D; CHAR8 Cs[32]; UINTN n = 0;
+  if (!HiveOpen (&H, Buf, Size)) return 0;
+  Sel = HiveFindKey (&H, H.Root, "Select"); if (Sel) HiveGetDword (&H, Sel, "Current", &Cur);
+  AsciiSPrint (Cs, sizeof Cs, "ControlSet%03u", Cur);
+  UINT32 Set = HiveFindKey (&H, H.Root, Cs), Svc = Set ? HiveFindKey (&H, Set, "Services") : 0;
+  if (!Svc) return 0;
+  /* group order: REG_MULTI_SZ list of group names */
+  UINT32 Sgo = HiveFindKey (&H, HiveFindKey (&H, Set, "Control"), "ServiceGroupOrder");
+  CHAR8 *Groups = NULL; UINTN GroupLen = 0;
+  if (Sgo && HiveGetValue (&H, Sgo, "List", &T, &D, &L) && T == REG_MULTI_SZ) {
+    Groups = AllocateZeroPool (L / 2 + 2); GroupLen = L / 2;
+    for (UINT32 i = 0; i + 1 < L; i += 2) Groups[i / 2] = (CHAR8)D[i];
+  }
+  UINT32 *Subs = AllocatePool (4 * 1024); INTN Ns = HiveSubkeys (&H, Svc, Subs, 1024);
+  for (INTN i = 0; i < Ns && n < Max; i++) {
+    UINT32 Start;
+    BOOT_SVC *S = &Out[n]; SetMem (S, sizeof *S, 0);
+    HiveKeyName (&H, Subs[i], S->Name, sizeof S->Name);
+    if (!HiveGetDword (&H, Subs[i], "Start", &Start)) continue;
+    /* the boot volume is FAT in this bring-up, so Fastfat is forced into the boot-start set */
+    if (Start != 0 && AsciiStriCmp (S->Name, "Fastfat") != 0) continue;
+    if (!HiveGetString (&H, Subs[i], "ImagePath", S->Image, sizeof S->Image) || S->Image[0] == 0)
+      AsciiSPrint (S->Image, sizeof S->Image, "System32\\Drivers\\%a.sys", S->Name);
+    CHAR8 Grp[64] = ""; HiveGetString (&H, Subs[i], "Group", Grp, sizeof Grp);
+    HiveGetDword (&H, Subs[i], "Tag", &S->Tag);
+    S->Group = 0xFFFF; UINT32 Idx = 0;
+    for (UINTN o = 0; o < GroupLen && Groups[o]; Idx++) { if (AsciiStriCmp (Groups + o, Grp) == 0) { S->Group = Idx; break; } o += AsciiStrLen (Groups + o) + 1; }
+    n++;
+  }
+  for (UINTN a = 1; a < n; a++) {            /* insertion sort: group order, then tag */
+    BOOT_SVC Key = Out[a]; UINTN b = a;
+    while (b > 0 && (Out[b-1].Group > Key.Group || (Out[b-1].Group == Key.Group && Out[b-1].Tag > Key.Tag))) { Out[b] = Out[b-1]; b--; }
+    Out[b] = Key;
+  }
+  return n;
+}
+
+
+/* ---- ARMv7 short-descriptor page tables: identity map + image VAs (NT kernel space at 0x80000000) ---- */
+#define L1_SECT_NORMAL ((1u<<12)|(3u<<10)|(1u<<3)|(1u<<2)|2u)
+#define L1_SECT_DEV    ((3u<<10)|(1u<<2)|2u)
+#define L2_PAGE_NORMAL ((1u<<6)|(3u<<4)|(1u<<3)|(1u<<2)|2u)
+STATIC UINT32 *gL1;
+STATIC NT_BOOTVID_EXT *gBootVid;
+
+/*
+ * NT-style layout on ARMv7: the "PDE page" (1024 entries, one per 4 MB) lives at 0xC0300000 and doubles as the
+ * hardware L2 table that maps the PTE area at 0xC0000000. Every PTE page is 4 consecutive 1 KB hardware L2 tables,
+ * so each NT PDE is mirrored by 4 L1 descriptors. 0..2 GB stay identity-mapped with sections for the boot phase.
+ */
+STATIC UINT32 *gPde;
+STATIC EFI_STATUS NewPage (UINT32 **Out)
+{
+  EFI_PHYSICAL_ADDRESS T = 0xFFFFFFFF;
+  if (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiRuntimeServicesData, 1, &T))) return EFI_OUT_OF_RESOURCES;
+  SetMem ((VOID *)(UINTN)T, 4096, 0); *Out = (UINT32 *)(UINTN)T; return EFI_SUCCESS;
+}
+STATIC UINT32 gMapAttr = L2_PAGE_NORMAL;
+STATIC EFI_STATUS MapOne (UINT32 Va, UINT32 Pa)
+{
+  UINT32 r = Va >> 22, *T;
+  if (!(gPde[r] & 2)) {
+    if (EFI_ERROR (NewPage (&T))) return EFI_OUT_OF_RESOURCES;
+    gPde[r] = (UINT32)(UINTN)T | L2_PAGE_NORMAL;
+    for (UINT32 q = 0; q < 4; q++) gL1[r * 4 + q] = ((UINT32)(UINTN)T + q * 0x400) | 1;
+  }
+  T = (UINT32 *)(UINTN)(gPde[r] & ~0xFFFu);
+  T[(Va >> 12) & 0x3FF] = (Pa & ~0xFFFu) | gMapAttr;
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS BuildPageTables (VOID)
+{
+  EFI_PHYSICAL_ADDRESS A = 0xFFFFFFFF;
+  if (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiRuntimeServicesData, 8, &A))) return EFI_OUT_OF_RESOURCES;
+  UINT32 P = ((UINT32)A + 0x3FFF) & ~0x3FFFu;                 /* L1 is 16 KB, 16 KB aligned */
+  gL1 = (UINT32 *)(UINTN)P; SetMem (gL1, 0x4000, 0);
+  /* devices: only GIC/UART/RTC/virtio (0x08000000..0x0BFFFFFF). Everything below stays unmapped so that NULL
+     dereferences fault instead of hitting the flash (a stray store there erased the firmware). */
+  for (UINT32 i = 0x080; i < 0x0C0; i++) gL1[i] = (i << 20) | L1_SECT_DEV;
+  {
+    /* identity-map only the RAM that actually exists, so the rest of 1..2 GB (user VAs such as 0x7C900000 and
+       0x7FFE0000) is free for the system process */
+    UINTN Sz = 0, Key, Ds; UINT32 Ver, Top = 0x400;
+    gBS->GetMemoryMap (&Sz, NULL, &Key, &Ds, &Ver);
+    Sz += 8 * Ds;
+    EFI_MEMORY_DESCRIPTOR *M = AllocatePool (Sz);
+    if (M && !EFI_ERROR (gBS->GetMemoryMap (&Sz, M, &Key, &Ds, &Ver))) {
+      for (UINT8 *P = (UINT8 *)M; P < (UINT8 *)M + Sz; P += Ds) {
+        EFI_MEMORY_DESCRIPTOR *E = (EFI_MEMORY_DESCRIPTOR *)P;
+        UINT64 End = E->PhysicalStart + E->NumberOfPages * 4096;
+        if (E->Type == EfiMemoryMappedIO || E->Type == EfiMemoryMappedIOPortSpace || E->PhysicalStart < 0x40000000ull) continue;
+        if (End > 0x80000000ull) End = 0x80000000ull;
+        if ((UINT32)(End >> 20) + 1 > Top) Top = (UINT32)((End + 0xFFFFF) >> 20);
+      }
+    }
+    if (M) FreePool (M);
+    for (UINT32 i = 0x400; i < Top && i < 0x800; i++) gL1[i] = (i << 20) | L1_SECT_NORMAL;
+  }
+  if (EFI_ERROR (NewPage (&gPde))) return EFI_OUT_OF_RESOURCES;
+  for (UINTN m = 0; m < gMapCount; m++)
+    for (UINT32 pg = 0; pg < gMaps[m].Pages; pg++)
+      if (EFI_ERROR (MapOne (gMaps[m].Va + pg * 4096, gMaps[m].Pa + pg * 4096))) return EFI_OUT_OF_RESOURCES;
+  {
+    UINT32 *U;                                                /* KI_USER_SHARED_DATA at 0xFFFF9000 */
+    if (EFI_ERROR (NewPage (&U))) return EFI_OUT_OF_RESOURCES;
+    if (EFI_ERROR (MapOne (0xFFFF9000u, (UINT32)(UINTN)U))) return EFI_OUT_OF_RESOURCES;
+  }
+  {
+    /* HAL device window (HAL_VA_START 0xFFC00000): GICD, GICC, PL011, PL031 at fixed kernel VAs so that they stay
+       reachable from every process (the identity map only exists in the boot/system L1) */
+    static const UINT32 Dev[4] = { 0x08000000u, 0x08010000u, 0x09000000u, 0x09010000u };
+    gMapAttr = (3u << 4) | (1u << 2) | 2u | 1u;
+    for (UINT32 i = 0; i < 4; i++) if (EFI_ERROR (MapOne (0xFFC00000u + i * 0x1000, Dev[i]))) return EFI_OUT_OF_RESOURCES;
+    gMapAttr = L2_PAGE_NORMAL;
+  }
+  /* self map: PDE page is the PTE page of the PTE area (region 0x300) */
+  gPde[0x300] = (UINT32)(UINTN)gPde | L2_PAGE_NORMAL;
+  for (UINT32 q = 0; q < 4; q++) gL1[0x300 * 4 + q] = ((UINT32)(UINTN)gPde + q * 0x400) | 1;
+  return EFI_SUCCESS;
+}
+
+STATIC VOID InstallPageTables (VOID)
+{
+  UINT32 Ttbr = (UINT32)(UINTN)gL1 | 0x4A;      /* inner/outer write-back */
+  __asm__ volatile (
+    "dsb\n mcr p15,0,%0,c2,c0,0\n mcr p15,0,%1,c2,c0,2\n mcr p15,0,%2,c3,c0,0\n"
+    "mcr p15,0,%1,c8,c7,0\n mcr p15,0,%1,c7,c5,0\n dsb\n isb\n" :: "r"(Ttbr), "r"(0), "r"(1) : "memory");
+}
+
+/* ---- memory descriptors (replaces INT 15h/E820) ---- */
+STATIC NT_MEM_TYPE MapType (UINT32 T)
+{
+  switch (T) {
+    case EfiConventionalMemory: case EfiBootServicesCode: return LoaderFree;
+    case EfiBootServicesData: case EfiLoaderData: return LoaderOsloaderHeap;   /* loader block, hive, strings: kept until MmFreeLoaderBlock */
+    case EfiLoaderCode: return LoaderSystemCode;   /* kernel/HAL/driver images and the loader itself: never free */
+    case EfiRuntimeServicesData: return LoaderMemoryData;  /* loader page tables: RAM, but never freed */
+    case EfiPalCode: return LoaderNlsData;         /* NLS tables (allocated contiguously, see below) */
+    case EfiUnusableMemory: return LoaderBad;
+    default: return LoaderFirmwarePermanent;
+  }
+}
+
+/* Called right before ExitBootServices: the descriptors are pool-allocated up front so that
+ * the memory map is not modified between GetMemoryMap and ExitBootServices. */
+STATIC EFI_STATUS BuildMemory (LE *Head, NT_MDL *Pool, UINTN PoolMax, UINTN *MapKey)
+{
+  UINTN Sz = 0, Key, Ds; UINT32 Ver; EFI_MEMORY_DESCRIPTOR *Map, *D; NT_MDL *Last = NULL; UINTN n = 0;
+  gBS->GetMemoryMap (&Sz, NULL, &Key, &Ds, &Ver);
+  Sz += 8 * Ds; Map = AllocatePool (Sz);
+  if (Map == NULL) return EFI_OUT_OF_RESOURCES;
+  UINTN Got = Sz;
+  EFI_STATUS S = gBS->GetMemoryMap (&Got, Map, &Key, &Ds, &Ver);
+  if (EFI_ERROR (S)) return S;
+  LeInit (Head);
+  for (D = Map; (UINT8 *)D < (UINT8 *)Map + Got; D = (VOID *)((UINT8 *)D + Ds)) {
+    UINT32 T = MapType (D->Type), B = (UINT32)(D->PhysicalStart >> 12);
+    if (Last && Last->MemoryType == T && Last->BasePage + Last->PageCount == B) { Last->PageCount += (UINT32)D->NumberOfPages; continue; }
+    if (n >= PoolMax) return EFI_BUFFER_TOO_SMALL;
+    NT_MDL *M = &Pool[n++];
+    M->MemoryType = T; M->BasePage = B; M->PageCount = (UINT32)D->NumberOfPages;
+    LeInsertTail (Head, &M->ListEntry); Last = M;
+  }
+  *MapKey = Key;
+  return EFI_SUCCESS;
+}
+
+STATIC CHAR8 *Dup (CONST CHAR8 *S) { UINTN L = AsciiStrLen (S) + 1; CHAR8 *R = AllocatePool (L); CopyMem (R, S, L); return R; }
+
+/* The ESP only carries the EFI boot files and BOOT.INI; the NT system volume is a separate partition.  Find the
+ * file system that holds <NtPath>\SYSTEM32\NTOSKRNL.EXE and make it the root for everything that follows. */
+STATIC VOID SelectNtVolume (CONST CHAR8 *NtPath)
+{
+  CHAR16 Probe[160]; EFI_HANDLE *H; UINTN N = 0;
+  UnicodeSPrint (Probe, sizeof Probe, L"%a\\SYSTEM32\\NTOSKRNL.EXE", NtPath);
+  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &N, &H))) return;
+  for (UINTN i = 0; i < N; i++) {
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs; EFI_FILE_PROTOCOL *Root, *F;
+    if (EFI_ERROR (gBS->HandleProtocol (H[i], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs)) || EFI_ERROR (Fs->OpenVolume (Fs, &Root))) continue;
+    if (!EFI_ERROR (Root->Open (Root, &F, Probe, EFI_FILE_MODE_READ, 0))) {
+      F->Close (F); gRoot = Root; Print (L"  NT system volume: file system handle %u of %u\n", i, N); FreePool (H); return;
+    }
+    Root->Close (Root);
+  }
+  FreePool (H);
+  Print (L"  no separate NT volume found, using the boot volume\n");
+}
+
+/* ---- quiet display: loader messages go to the serial console only, the screen stays black for the kernel's boot logo ---- */
+STATIC VOID QuietDisplay (VOID)
+{
+  EFI_GRAPHICS_OUTPUT_PROTOCOL *G; EFI_GRAPHICS_OUTPUT_BLT_PIXEL Black = { 0, 0, 0, 0 };
+  EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *Out; EFI_HANDLE *H; UINTN N, i;
+  if (EFI_ERROR (gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&G))) return;
+  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleTextOutProtocolGuid, NULL, &N, &H))) return;
+  for (i = 0; i < N; i++) {                                /* a text console that is not drawn on a framebuffer = the UART terminal */
+    VOID *Any;
+    if (!EFI_ERROR (gBS->HandleProtocol (H[i], &gEfiGraphicsOutputProtocolGuid, &Any))) continue;
+    if (EFI_ERROR (gBS->HandleProtocol (H[i], &gEfiDevicePathProtocolGuid, &Any))) continue;   /* ConOut/StdErr splitters: no device */
+    if (EFI_ERROR (gBS->HandleProtocol (H[i], &gEfiSimpleTextOutProtocolGuid, (VOID **)&Out)) || Out == gST->ConOut) continue;
+    gST->ConOut->EnableCursor (gST->ConOut, FALSE);
+    gST->ConOut = Out;
+    G->Blt (G, &Black, EfiBltVideoFill, 0, 0, 0, 0, G->Mode->Info->HorizontalResolution, G->Mode->Info->VerticalResolution, 0);
+    break;
+  }
+  FreePool (H);
+}
+
+EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
+{
+  EFI_LOADED_IMAGE_PROTOCOL *Li; EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs; VOID *Buf; UINTN Size; NT_LDR_ENTRY *K;
+  QuietDisplay ();
+  Print (L"NTLDR-ARM (UEFI) - OS loader for ARM32\n");
+  if (EFI_ERROR (gBS->HandleProtocol (Image, &gEfiLoadedImageProtocolGuid, (VOID **)&Li)) ||
+      EFI_ERROR (gBS->HandleProtocol (Li->DeviceHandle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs)) ||
+      EFI_ERROR (Fs->OpenVolume (Fs, &gRoot))) { Print (L"cannot open boot volume\n"); return EFI_LOAD_ERROR; }
+
+  /* Boot debugger hook: if \\DEBUG exists on the boot volume, print our load address and wait
+   * until a debugger (QEMU gdbstub: "set var gWaitForDebugger=0") releases us.  gdb loads symbols with
+   *   add-symbol-file NtLdrArm.debug -o <ImageBase>                                                  */
+  Print (L"loader image base = 0x%08x, size 0x%x\n", (UINT32)(UINTN)Li->ImageBase, (UINT32)Li->ImageSize);
+  { EFI_FILE_PROTOCOL *Dbg;
+    if (!EFI_ERROR (gRoot->Open (gRoot, &Dbg, L"\\DEBUG", EFI_FILE_MODE_READ, 0))) {
+      Dbg->Close (Dbg);
+      Print (L"DEBUG file found: waiting for debugger (gWaitForDebugger at 0x%08x)\n", (UINT32)(UINTN)&gWaitForDebugger);
+      while (gWaitForDebugger) { __asm__ volatile ("yield"); }
+    } }
+
+  NT_LPB *B = AllocateZeroPool (sizeof *B);
+  B->Magic = LPB_MAGIC;
+  LeInit (&B->LoadOrderListHead); LeInit (&B->BootDriverListHead);
+
+  Print (L"disks:\n");
+  LE *Disks = AllocateZeroPool (sizeof (LE)); BuildArcDisks (Disks); B->ArcDiskInformation = Disks;
+
+  Print (L"video:\n");
+  NT_BOOTVID_EXT *Ext = AllocateZeroPool (sizeof *Ext); InitBootVideo (Ext); gBootVid = Ext;
+  {
+    /* real LOADER_PARAMETER_EXTENSION (arc.h), 32-bit ARM layout: Size, Profile(16), Major, Minor, ..., FirmwareDescriptorListHead */
+    UINT32 *X = AllocateZeroPool (96);
+    X[0] = 72; X[5] = 5; X[6] = 2;
+    X[19] = 0x46504F47; X[20] = Ext->FbBase; X[21] = Ext->Width; X[22] = Ext->Height; X[23] = Ext->Stride;   /* 'GOPF': UEFI GOP framebuffer for uefifb.sys */
+    {
+      UINT32 End = 0x80000000u;
+      for (UINTN m = 0; m < gMapCount; m++) { UINT32 E = gMaps[m].Va + gMaps[m].Pages * 4096; if (E > End) End = E; }
+      if (End < 0x80800000u) End = 0x80800000u;
+      End = (End + 0x3FFFFFu) & ~0x3FFFFFu;
+      X[10] = (End - 0x80000000u) >> 12;                 /* LoaderPagesSpanned */
+    }
+    ((LE *)&X[16])->Flink = (LE *)&X[16]; ((LE *)&X[16])->Blink = (LE *)&X[16];
+    B->Extension = X;
+  }
+
+  Print (L"boot.ini:\n");
+  CHAR8 *Dev, *NtPath, *Opts, *Title;
+  ParseBootIni (&Dev, &NtPath, &Opts, &Title);
+  Print (L"  \"%a\"  device=%a  path=%a  options=%a\n", Title, Dev, NtPath, Opts);
+  SelectNtVolume (NtPath);
+  CHAR16 Sys32[128]; UnicodeSPrint (Sys32, sizeof Sys32, L"%a\\SYSTEM32", NtPath);
+  CHAR16 Tmp[192]; EFI_STATUS S; NT_LDR_ENTRY *E; CHAR8 Who[48];
+
+  /* 1. kernel, 2. HAL, 3. boot-start drivers: load everything first, then bind imports (kernel<->hal are circular in NT) */
+  Print (L"images:\n");
+  UnicodeSPrint (Tmp, sizeof Tmp, L"%s\\NTOSKRNL.EXE", Sys32);
+  CONST CHAR16 *Fixed[2] = { Tmp, NULL };
+  CHAR16 HalPath[192]; UnicodeSPrint (HalPath, sizeof HalPath, L"%s\\HAL.DLL", Sys32); Fixed[1] = HalPath;
+  for (UINTN i = 0; i < 2; i++) {
+    S = ReadFile ((CHAR16 *)Fixed[i], &Buf, &Size);
+    if (EFI_ERROR (S)) { Print (L"  %s: %r\n", Fixed[i], S); return S; }
+    E = AllocateZeroPool (sizeof *E);
+    Print (L"  %s\n", Fixed[i]);
+    S = LoadPe (Buf, Size, E); if (EFI_ERROR (S)) { Print (L"  load failed: %r\n", S); return S; }
+    E->FullDllName = MakeUstr (Fixed[i]); E->BaseDllName = MakeUstr (BaseName (Fixed[i]));
+    ToAscii (BaseName (Fixed[i]), gMods[gModCount].Name, 48); gMods[gModCount++].E = E;
+    LeInsertTail (&B->LoadOrderListHead, &E->InLoadOrderLinks);
+    if (i == 0) K = E;
+  }
+  /* SYSTEM hive: boot-start drivers come from ControlSet\Services (Start=0) in group order */
+  VOID *HiveBuf = NULL; UINTN HiveSize = 0;
+  UnicodeSPrint (Tmp, sizeof Tmp, L"%s\\CONFIG\\SYSTEM", Sys32);
+  if (EFI_ERROR (ReadFile (Tmp, &HiveBuf, &HiveSize))) HiveBuf = NULL;
+  STATIC BOOT_SVC Svcs[64]; UINTN Nsvc = HiveBuf ? HiveBootDrivers (HiveBuf, HiveSize, Svcs, 64) : 0;
+  Print (L"boot-start drivers (%a):\n", Nsvc ? "from SYSTEM hive" : "directory scan, no usable hive");
+  CHAR16 Names[16][64]; CHAR16 DrvDir[192]; UnicodeSPrint (DrvDir, sizeof DrvDir, L"%s\\DRIVERS", Sys32);
+  UINTN Nd = 0;
+  if (Nsvc == 0) Nd = ListDir (DrvDir, Names, 16);
+  UINTN Total = Nsvc ? Nsvc : Nd;
+  for (UINTN i = 0; i < Total; i++) {
+    if (Nsvc) {
+      CHAR8 *Img = Svcs[i].Image; if (Img[0] == '\\') { CHAR8 *Sl = AsciiStrStr (Img + 1, "\\"); if (Sl) Img = Sl; }
+      UnicodeSPrint (Tmp, sizeof Tmp, L"%a\\%a", NtPath, Img);
+      for (CHAR16 *c = Tmp; *c; c++) if (*c == L'/') *c = L'\\';
+      Print (L"  [%a grp=%u tag=%u] %s ", Svcs[i].Name, Svcs[i].Group == 0xFFFF ? 0 : Svcs[i].Group, Svcs[i].Tag, Tmp);
+    } else {
+      UnicodeSPrint (Tmp, sizeof Tmp, L"%s\\%s", DrvDir, Names[i]); Print (L"  %s ", Tmp);
+    }
+    S = ReadFile (Tmp, &Buf, &Size);
+    if (EFI_ERROR (S)) { Print (L"- not on disk, skipped\n"); continue; }
+    Print (L"\n");
+    E = AllocateZeroPool (sizeof *E);
+    if (EFI_ERROR (LoadPe (Buf, Size, E))) { Print (L"  skipped (load failed)\n"); continue; }
+    E->FullDllName = MakeUstr (Tmp); E->BaseDllName = MakeUstr (BaseName (Tmp));
+    ToAscii (BaseName (Tmp), gMods[gModCount].Name, 48); gMods[gModCount++].E = E;
+    LeInsertTail (&B->LoadOrderListHead, &E->InLoadOrderLinks);
+    NT_BOOT_DRIVER *Bd = AllocateZeroPool (sizeof *Bd);
+    Bd->FilePath = MakeUstr (Tmp); Bd->LdrEntry = E;
+    if (Nsvc) { CHAR16 Rp[160]; UnicodeSPrint (Rp, sizeof Rp, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\%a", Svcs[i].Name); Bd->RegistryPath = MakeUstr (Rp); }
+    LeInsertTail (&B->BootDriverListHead, &Bd->Link);
+  }
+  Print (L"imports:\n");
+  for (UINTN i = 0; i < gModCount; i++) { ToAscii (L"", Who, 1); if (ResolveImports (gMods[i].E, gMods[i].Name)) return EFI_LOAD_ERROR; }
+
+  Print (L"system hive / nls:\n");
+  if (HiveBuf) { B->RegistryBase = HiveBuf; B->RegistryLength = (UINT32)HiveSize; Print (L"  SYSTEM hive: %u bytes @0x%08x\n", HiveSize, (UINT32)(UINTN)HiveBuf); }
+  else Print (L"  no SYSTEM hive\n");
+  NT_NLS *Nls = AllocateZeroPool (sizeof *Nls);
+  {
+    /* The kernel copies InitNlsTableSize bytes (sum of LoaderNlsData descriptors) starting at AnsiCodePageData and
+       addresses OEM/case tables by pointer difference: all three must sit contiguously in one NlsData block. */
+    CHAR16 *Nm[3] = { L"C_1252.NLS", L"C_437.NLS", L"L_INTL.NLS" }; VOID *Fb[3]; UINTN Fs[3]; UINTN Tot = 0;
+    for (UINTN k = 0; k < 3; k++) {
+      UnicodeSPrint (Tmp, sizeof Tmp, L"%s\\%s", Sys32, Nm[k]);
+      if (EFI_ERROR (ReadFile (Tmp, &Fb[k], &Fs[k]))) { Fb[k] = NULL; Fs[k] = 0; }
+      Tot += (Fs[k] + 15) & ~15u;
+    }
+    EFI_PHYSICAL_ADDRESS NA = 0;
+    if (Tot && !EFI_ERROR (gBS->AllocatePages (AllocateAnyPages, EfiPalCode, (Tot + 4095) >> 12, &NA))) {
+      UINT8 *P = (UINT8 *)(UINTN)NA; SetMem (P, ((Tot + 4095) >> 12) << 12, 0);
+      VOID **Dst[3] = { &Nls->Ansi, &Nls->Oem, &Nls->UnicodeCase }; UINT32 *Ln[3] = { &Nls->AnsiLen, &Nls->OemLen, &Nls->CaseLen };
+      for (UINTN k = 0; k < 3; k++) { if (Fb[k]) CopyMem (P, Fb[k], Fs[k]); *Dst[k] = P; *Ln[k] = (UINT32)Fs[k]; P += (Fs[k] + 15) & ~15u; }
+    }
+  }
+  B->NlsData = Nls; Print (L"  nls: ansi=%u oem=%u case=%u bytes\n", Nls->AnsiLen, Nls->OemLen, Nls->CaseLen);
+
+  B->ArcBootDeviceName = Dev; B->ArcHalDeviceName = Dev;
+  B->NtBootPathName = Dup2 (NtPath, AsciiStrLen (NtPath) + 1); AsciiStrCatS (B->NtBootPathName, AsciiStrLen (NtPath) + 2, "\\");
+  B->NtHalPathName = Dup ("\\"); B->LoadOptions = Opts;
+
+  S = BuildPageTables (); if (EFI_ERROR (S)) { Print (L"page tables: %r\n", S); return S; }
+  Print (L"page tables: L1 @0x%08x, %u image mappings\n", (UINT32)(UINTN)gL1, (UINT32)gMapCount);
+  Print (L"handoff: ExitBootServices, jumping to kernel (entry 0x%08x, LoaderBlock 0x%08x)...\n", K->EntryPoint, (UINT32)(UINTN)B);
+  UINTN PoolMax = 256, Key;
+  NT_MDL *Pool = AllocateZeroPool (PoolMax * sizeof (NT_MDL));
+  S = BuildMemory (&B->MemoryDescriptorListHead, Pool, PoolMax, &Key);
+  if (EFI_ERROR (S)) { Print (L"memory map: %r\n", S); return S; }
+  S = gBS->ExitBootServices (Image, Key);
+  if (EFI_ERROR (S)) {                       /* map changed: rebuild once and retry */
+    S = BuildMemory (&B->MemoryDescriptorListHead, Pool, PoolMax, &Key);
+    if (!EFI_ERROR (S)) S = gBS->ExitBootServices (Image, Key);
+    if (EFI_ERROR (S)) return S;
+  }
+  InstallPageTables ();
+  __asm__ volatile ("cpsid if" ::: "memory");
+  ((VOID (*)(NT_LPB *))(UINTN)K->EntryPoint) (B);   /* KiSystemStartup(LoaderBlock); thumb bit is in the entry address */
+  for (;;) ;
+}

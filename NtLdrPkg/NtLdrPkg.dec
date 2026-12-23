@@ -1,0 +1,5 @@
+[Defines]
+  DEC_SPECIFICATION = 0x00010005
+  PACKAGE_NAME      = NtLdrPkg
+  PACKAGE_GUID      = 5c0d7a2e-3b11-4f0a-8a55-2f7e1a9b6c10
+  PACKAGE_VERSION   = 0.1
