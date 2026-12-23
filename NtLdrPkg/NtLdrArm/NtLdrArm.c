@@ -16,6 +16,7 @@
 #include <Protocol/SimpleFileSystem.h>
 #include <Protocol/LoadedImage.h>
 #include <Protocol/BlockIo.h>
+#include <Guid/Acpi.h>
 #include <Protocol/GraphicsOutput.h>
 #include <Guid/FileInfo.h>
 #include <IndustryStandard/PeImage.h>
@@ -564,7 +565,7 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
   NT_BOOTVID_EXT *Ext = AllocateZeroPool (sizeof *Ext); InitBootVideo (Ext); gBootVid = Ext;
   {
     /* real LOADER_PARAMETER_EXTENSION (arc.h), 32-bit ARM layout: Size, Profile(16), Major, Minor, ..., FirmwareDescriptorListHead */
-    UINT32 *X = AllocateZeroPool (96);
+    UINT32 *X = AllocateZeroPool (128);
     X[0] = 72; X[5] = 5; X[6] = 2;
     X[19] = 0x46504F47; X[20] = Ext->FbBase; X[21] = Ext->Width; X[22] = Ext->Height; X[23] = Ext->Stride;   /* 'GOPF': UEFI GOP framebuffer for uefifb.sys */
     {
@@ -573,6 +574,12 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
       if (End < 0x80800000u) End = 0x80800000u;
       End = (End + 0x3FFFFFu) & ~0x3FFFFFu;
       X[10] = (End - 0x80000000u) >> 12;                 /* LoaderPagesSpanned */
+    }
+    {                                                    /* 'ACPI': the RSDP, for the HAL */
+      VOID *Rsdp = NULL;
+      if (EFI_ERROR (EfiGetSystemConfigurationTable (&gEfiAcpi20TableGuid, &Rsdp))) EfiGetSystemConfigurationTable (&gEfiAcpi10TableGuid, &Rsdp);
+      if (Rsdp != NULL) { X[24] = 0x49504341; X[25] = (UINT32)(UINTN)Rsdp; }
+      Print (L"  ACPI: RSDP at 0x%08x\n", X[25]);
     }
     ((LE *)&X[16])->Flink = (LE *)&X[16]; ((LE *)&X[16])->Blink = (LE *)&X[16];
     B->Extension = X;
