@@ -17,6 +17,7 @@
 #include <Protocol/LoadedImage.h>
 #include <Protocol/BlockIo.h>
 #include <Guid/Acpi.h>
+#include <Library/IoLib.h>
 #include <Protocol/GraphicsOutput.h>
 #include <Guid/FileInfo.h>
 #include <IndustryStandard/PeImage.h>
@@ -72,6 +73,57 @@ STATIC EFI_STATUS ReadFile (CHAR16 *Path, VOID **Buf, UINTN *Size)
 }
 
 /* ARC disk information: MBR signature + checksum of every physical disk */
+STATIC BOOLEAN IsQsd8250 (VOID);
+/* ---- ACPI tables of QEMU's virt machine: its 32-bit firmware does not install them, so take them from fw_cfg the way
+   edk2's QemuFwCfgAcpiPlatformDxe does (etc/table-loader is a small script: allocate, add pointer, add checksum) ---- */
+#define FWCFG_BASE 0x09020000u
+STATIC UINT32 Be32 (UINT32 V) { return SwapBytes32 (V); }
+STATIC VOID FwCfgSelect (UINT16 Key) { MmioWrite16 (FWCFG_BASE + 8, SwapBytes16 (Key)); }
+STATIC VOID FwCfgRead (VOID *Buf, UINTN Len) { UINT8 *B = Buf; while (Len--) *B++ = MmioRead8 (FWCFG_BASE); }
+typedef struct { UINT32 Size; UINT16 Select, Reserved; CHAR8 Name[56]; } FWCFG_FILE;
+#pragma pack(1)
+typedef struct { UINT32 Cmd; union { struct { CHAR8 File[56]; UINT32 Align; UINT8 Zone; } Alloc; struct { CHAR8 Pointer[56], Pointee[56]; UINT32 Offset; UINT8 Size; } Ptr;
+                 struct { CHAR8 File[56]; UINT32 Result, Start, Length; } Sum; UINT8 Pad[124]; } u; } TABLE_CMD;
+#pragma pack()
+STATIC BOOLEAN FwCfgFind (CONST CHAR8 *Name, FWCFG_FILE *F)
+{
+  UINT32 N; FwCfgSelect (0x19); FwCfgRead (&N, 4);
+  for (N = Be32 (N); N != 0; N--) { FwCfgRead (F, sizeof *F); if (AsciiStrCmp (F->Name, Name) == 0) { F->Size = Be32 (F->Size); F->Select = SwapBytes16 (F->Select); return TRUE; } }
+  return FALSE;
+}
+STATIC VOID *QemuAcpiTables (VOID)
+{
+  struct { CHAR8 Name[56]; UINT8 *Data; UINT32 Size; } Blob[16]; UINTN Blobs = 0; CHAR8 Sig[4]; FWCFG_FILE F; VOID *Rsdp = NULL;
+  FwCfgSelect (0); FwCfgRead (Sig, 4);
+  if (CompareMem (Sig, "QEMU", 4) != 0 || !FwCfgFind ("etc/table-loader", &F)) return NULL;
+  UINT32 Count = F.Size / sizeof (TABLE_CMD); TABLE_CMD *Cmds = AllocatePool (F.Size);
+  if (Cmds == NULL) return NULL;
+  FwCfgSelect (F.Select); FwCfgRead (Cmds, F.Size);
+  for (UINT32 i = 0; i < Count; i++) {
+    TABLE_CMD *C = &Cmds[i];
+    if (C->Cmd == 1 && Blobs < 16 && FwCfgFind (C->u.Alloc.File, &F)) {
+      EFI_PHYSICAL_ADDRESS Pa = 0x7FFFFFFF;
+      if (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiACPIReclaimMemory, EFI_SIZE_TO_PAGES (F.Size), &Pa))) return NULL;
+      CopyMem (Blob[Blobs].Name, C->u.Alloc.File, 56); Blob[Blobs].Data = (UINT8 *)(UINTN)Pa; Blob[Blobs].Size = F.Size;
+      FwCfgSelect (F.Select); FwCfgRead (Blob[Blobs].Data, F.Size);
+      if (AsciiStrCmp (C->u.Alloc.File, "etc/acpi/rsdp") == 0) Rsdp = Blob[Blobs].Data;
+      Blobs++;
+    } else if (C->Cmd == 2) {
+      UINT8 *D = NULL, *T = NULL; UINT64 V = 0;
+      for (UINTN b = 0; b < Blobs; b++) { if (AsciiStrCmp (Blob[b].Name, C->u.Ptr.Pointer) == 0) D = Blob[b].Data; if (AsciiStrCmp (Blob[b].Name, C->u.Ptr.Pointee) == 0) T = Blob[b].Data; }
+      if (D == NULL || T == NULL || C->u.Ptr.Size > 8) continue;
+      CopyMem (&V, D + C->u.Ptr.Offset, C->u.Ptr.Size); V += (UINTN)T; CopyMem (D + C->u.Ptr.Offset, &V, C->u.Ptr.Size);
+    } else if (C->Cmd == 3) {
+      for (UINTN b = 0; b < Blobs; b++) if (AsciiStrCmp (Blob[b].Name, C->u.Sum.File) == 0) {
+        UINT8 S = 0; for (UINT32 k = 0; k < C->u.Sum.Length; k++) S += Blob[b].Data[C->u.Sum.Start + k];
+        Blob[b].Data[C->u.Sum.Result] = (UINT8)(Blob[b].Data[C->u.Sum.Result] - S);
+      }
+    }
+  }
+  FreePool (Cmds);
+  return Rsdp;
+}
+
 STATIC VOID BuildArcDisks (LE *Head)
 {
   EFI_HANDLE *H; UINTN N = 0, Idx = 0;
@@ -578,6 +630,7 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
     {                                                    /* 'ACPI': the RSDP, for the HAL */
       VOID *Rsdp = NULL;
       if (EFI_ERROR (EfiGetSystemConfigurationTable (&gEfiAcpi20TableGuid, &Rsdp))) EfiGetSystemConfigurationTable (&gEfiAcpi10TableGuid, &Rsdp);
+      if (Rsdp == NULL && !IsQsd8250 ()) Rsdp = QemuAcpiTables ();
       if (Rsdp != NULL) { X[24] = 0x49504341; X[25] = (UINT32)(UINTN)Rsdp; }
       Print (L"  ACPI: RSDP at 0x%08x\n", X[25]);
     }
