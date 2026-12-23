@@ -153,10 +153,10 @@ STATIC VOID BuildArcDisks (LE *Head)
   EFI_HANDLE *H; UINTN N = 0, Idx = 0;
   LeInit (Head);
   if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &N, &H))) return;
-  for (UINTN i = 0; i < N; i++) {
-    EFI_BLOCK_IO_PROTOCOL *Bio;
+  for (UINTN k2 = 0; k2 < 2 * N; k2++) {                       /* built-in disks first: rdisk(0) must not depend on a card in the slot */
+    UINTN i = k2 % N; EFI_BLOCK_IO_PROTOCOL *Bio;
     if (EFI_ERROR (gBS->HandleProtocol (H[i], &gEfiBlockIoProtocolGuid, (VOID **)&Bio))) continue;
-    if (Bio->Media->LogicalPartition || !Bio->Media->MediaPresent) continue;
+    if (Bio->Media->LogicalPartition || !Bio->Media->MediaPresent || (Bio->Media->RemovableMedia != 0) != (k2 >= N)) continue;
     UINT32 Sector[128];
     if (EFI_ERROR (Bio->ReadBlocks (Bio, Bio->Media->MediaId, 0, 512, Sector))) continue;
     UINT32 Sum = 0; for (UINTN k = 0; k < 128; k++) Sum += Sector[k];
@@ -420,11 +420,19 @@ STATIC BOOLEAN IsQsd8250 (VOID)
   return (Midr & 0xFF00FFF0u) == 0x510000F0u;       /* Qualcomm, part 0x00F */
 }
 
+STATIC BOOLEAN IsExynos5420 (VOID)                          /* Galaxy Note Pro 12.2: Cortex-A15 r2p3, QEMU's is an r2p1 */
+{
+  UINT32 Midr;
+  __asm__ volatile ("mrc p15,0,%0,c0,c0,0" : "=r"(Midr));
+  return Midr == 0x412FC0F3u;
+}
+STATIC BOOLEAN IsVirt (VOID) { return !IsQsd8250 () && !IsExynos5420 (); }
+
 /* What the kernel and the HAL may use of a descriptor as ordinary memory */
 STATIC BOOLEAN IsRam (EFI_MEMORY_DESCRIPTOR *E)
 {
   if (E->Type == EfiMemoryMappedIO || E->Type == EfiMemoryMappedIOPortSpace) return FALSE;
-  if (IsQsd8250 ()) return E->Type != EfiReservedMemoryType;     /* modem, shared memory, log rings: uncached mappings only */
+  if (!IsVirt ()) return E->Type != EfiReservedMemoryType;     /* modem, shared memory, log rings: uncached mappings only */
   return E->PhysicalStart >= 0x40000000ull;
 }
 STATIC EFI_STATUS MapOne (UINT32 Va, UINT32 Pa)
@@ -448,7 +456,7 @@ STATIC EFI_STATUS BuildPageTables (VOID)
   gL1 = (UINT32 *)(UINTN)P; SetMem (gL1, 0x4000, 0);
   /* devices: only GIC/UART/RTC/virtio (0x08000000..0x0BFFFFFF). Everything below stays unmapped so that NULL
      dereferences fault instead of hitting the flash (a stray store there erased the firmware). */
-  if (!IsQsd8250 ()) for (UINT32 i = 0x080; i < 0x0C0; i++) gL1[i] = (i << 20) | L1_SECT_DEV;
+  if (IsVirt ()) for (UINT32 i = 0x080; i < 0x0C0; i++) gL1[i] = (i << 20) | L1_SECT_DEV;
   {
     /* identity-map only the RAM that actually exists, so the rest of 1..2 GB (user VAs such as 0x7C900000 and
        0x7FFE0000) is free for the system process */
@@ -479,10 +487,10 @@ STATIC EFI_STATUS BuildPageTables (VOID)
   }
   {
     /* HAL device window (HAL_VA_START 0xFFC00000): GICD, GICC, PL011, PL031 at fixed kernel VAs so that they stay
-       reachable from every process (the identity map only exists in the boot/system L1). HALQSD.DLL maps its own. */
+       reachable from every process (the identity map only exists in the boot/system L1). The other HALs map their own. */
     static const UINT32 Dev[4] = { 0x08000000u, 0x08010000u, 0x09000000u, 0x09010000u };
     gMapAttr = (3u << 4) | (1u << 2) | 2u | 1u;
-    for (UINT32 i = 0; i < 4 && !IsQsd8250 (); i++) if (EFI_ERROR (MapOne (0xFFC00000u + i * 0x1000, Dev[i]))) return EFI_OUT_OF_RESOURCES;
+    for (UINT32 i = 0; i < 4 && IsVirt (); i++) if (EFI_ERROR (MapOne (0xFFC00000u + i * 0x1000, Dev[i]))) return EFI_OUT_OF_RESOURCES;
     gMapAttr = L2_PAGE_NORMAL;
   }
   /* self map: PDE page is the PTE page of the PTE area (region 0x300) */
@@ -598,6 +606,21 @@ STATIC VOID SelectNtVolume (CONST CHAR8 *NtPath)
   Print (L"  no separate NT volume found, using the boot volume\n");
 }
 
+/* The whole screen: firmware may have picked a mode that shows part of the frame buffer only, for the sake of another system
+   (Exynos5420Pkg: a phone's portrait mode on the tablet's landscape panel). The full mode is as wide as the buffer's lines. */
+STATIC VOID FullScreenMode (VOID)
+{
+  EFI_GRAPHICS_OUTPUT_PROTOCOL *G; EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *Info; UINTN Size;
+  if (EFI_ERROR (gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&G))) return;
+  UINT32 Line = G->Mode->Info->PixelsPerScanLine;
+  if (G->Mode->Info->HorizontalResolution >= Line) return;
+  for (UINT32 m = 0; m < G->Mode->MaxMode; m++) {
+    if (EFI_ERROR (G->QueryMode (G, m, &Size, &Info))) continue;
+    BOOLEAN Full = Info->HorizontalResolution == Line; FreePool (Info);
+    if (Full) { G->SetMode (G, m); return; }
+  }
+}
+
 /* ---- quiet display: loader messages go to the serial console only, the screen stays black for the kernel's boot logo ---- */
 STATIC VOID QuietDisplay (VOID)
 {
@@ -621,6 +644,7 @@ STATIC VOID QuietDisplay (VOID)
 EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
 {
   EFI_LOADED_IMAGE_PROTOCOL *Li; EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs; VOID *Buf; UINTN Size; NT_LDR_ENTRY *K;
+  FullScreenMode ();
   QuietDisplay ();
   Print (L"NTLDR-ARM (UEFI) - OS loader for ARM32\n");
   if (EFI_ERROR (gBS->HandleProtocol (Image, &gEfiLoadedImageProtocolGuid, (VOID **)&Li)) ||
@@ -662,9 +686,17 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
     {                                                    /* 'ACPI': the RSDP, for the HAL */
       VOID *Rsdp = NULL;
       if (EFI_ERROR (EfiGetSystemConfigurationTable (&gEfiAcpi20TableGuid, &Rsdp))) EfiGetSystemConfigurationTable (&gEfiAcpi10TableGuid, &Rsdp);
-      if (Rsdp == NULL && !IsQsd8250 ()) Rsdp = QemuAcpiTables ();
+      if (Rsdp == NULL && IsVirt ()) Rsdp = QemuAcpiTables ();
       if (Rsdp != NULL) { X[24] = 0x49504341; X[25] = (UINT32)(UINTN)Rsdp; }
       Print (L"  ACPI: RSDP at 0x%08x\n", X[25]);
+    }
+    {                                                    /* 'TIME': seconds since 1970, for HALs that cannot reach their clock */
+      EFI_TIME T;
+      if (!EFI_ERROR (gST->RuntimeServices->GetTime (&T, NULL)) && T.Year >= 1970 && T.Month >= 1) {
+        UINT32 Y = T.Year - (T.Month < 3), M = T.Month < 3 ? T.Month + 9 : T.Month - 3;
+        UINT32 Days = Y * 365 + Y / 4 - Y / 100 + Y / 400 + (M * 153 + 2) / 5 + T.Day - 1 - 719468;
+        X[26] = 0x454D4954; X[27] = ((Days * 24 + T.Hour) * 60 + T.Minute) * 60 + T.Second;
+      }
     }
     ((LE *)&X[16])->Flink = (LE *)&X[16]; ((LE *)&X[16])->Blink = (LE *)&X[16];
     B->Extension = X;
@@ -684,9 +716,9 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
   CONST CHAR16 *Fixed[2] = { Tmp, NULL };
   CHAR16 HalPath[192]; UnicodeSPrint (HalPath, sizeof HalPath, L"%s\\HAL.DLL", Sys32); Fixed[1] = HalPath;
   for (UINTN i = 0; i < 2; i++) {
-    if (i == 1 && IsQsd8250 ()) {                    /* the machine's HAL, under the name everything imports */
-      CHAR16 Own[192]; UnicodeSPrint (Own, sizeof Own, L"%s\\HALQSD.DLL", Sys32);
-      Print (L"  Qualcomm QSD8250: %s\n", Own);
+    if (i == 1 && !IsVirt ()) {                      /* the machine's HAL, under the name everything imports */
+      CHAR16 Own[192]; UnicodeSPrint (Own, sizeof Own, L"%s\\%s", Sys32, IsQsd8250 () ? L"HALQSD.DLL" : L"HALEXY.DLL");
+      Print (L"  %s: %s\n", IsQsd8250 () ? L"Qualcomm QSD8250" : L"Samsung Exynos 5420", Own);
       S = ReadFile (Own, &Buf, &Size);
     } else S = ReadFile ((CHAR16 *)Fixed[i], &Buf, &Size);
     if (EFI_ERROR (S)) { Print (L"  %s: %r\n", Fixed[i], S); return S; }
@@ -696,7 +728,13 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
     E->FullDllName = MakeUstr (Fixed[i]); E->BaseDllName = MakeUstr (BaseName (Fixed[i]));
     ToAscii (BaseName (Fixed[i]), gMods[gModCount].Name, 48); gMods[gModCount++].E = E;
     LeInsertTail (&B->LoadOrderListHead, &E->InLoadOrderLinks);
-    if (i == 0) K = E;
+    if (i == 0) {
+      /* a clock that lost its battery: it is not earlier than when this kernel was linked (logon stops at an impossible date) */
+      UINT32 *X = B->Extension, Built = ((EFI_IMAGE_NT_HEADERS32 *)((UINT8 *)Buf + ((EFI_IMAGE_DOS_HEADER *)Buf)->e_lfanew))->FileHeader.TimeDateStamp;
+      Print (L"  clock: %u, kernel built: %u\n", X[26] == 0x454D4954 ? X[27] : 0, Built);
+      if (X[26] != 0x454D4954 || X[27] < Built) { X[26] = 0x454D4954; X[27] = Built; }
+      K = E;
+    }
   }
   /* SYSTEM hive: boot-start drivers come from ControlSet\Services (Start=0) in group order */
   VOID *HiveBuf = NULL; UINTN HiveSize = 0;
