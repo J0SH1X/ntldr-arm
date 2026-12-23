@@ -23,6 +23,30 @@
 #include <IndustryStandard/PeImage.h>
 #include "Hive.h"
 
+/* ---- memory for whatever the kernel gets to see ----
+ * The kernel reads the loader block through an identity map of the RAM below LOW_LIMIT; above it are the user addresses of the
+ * system process (ntdll) and, from 2 GB on, kernel space. The firmware hands memory out from the top, which on a machine with
+ * more than 1 GB is out of reach. So nothing here comes from the firmware's pool. */
+#define LOW_LIMIT 0x60000000u
+STATIC VOID *LowPages (UINTN Pages)
+{
+  EFI_PHYSICAL_ADDRESS A = LOW_LIMIT - 1;
+  if (Pages == 0) Pages = 1;
+  return EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiLoaderData, Pages, &A)) ? NULL : (VOID *)(UINTN)A;
+}
+STATIC VOID *LowPool (UINTN Size)                          /* never freed: the kernel takes it all back later */
+{
+  STATIC UINT8 *Next; STATIC UINTN Left; VOID *R;
+  Size = (Size + 15) & ~(UINTN)15;
+  if (Size >= 0x8000) return LowPages (EFI_SIZE_TO_PAGES (Size));
+  if (Size > Left) { Next = LowPages (16); Left = Next ? 0x10000 : 0; if (Next == NULL) return NULL; }
+  R = Next; Next += Size; Left -= Size;
+  return R;
+}
+STATIC VOID *LowZeroPool (UINTN Size) { VOID *R = LowPool (Size); if (R) SetMem (R, Size, 0); return R; }
+#define AllocateZeroPool LowZeroPool
+#define FreePool(p) do { } while (0)
+
 /* ---- NT structures (32-bit layout, matches public/internal/base/inc/arc.h) ---- */
 typedef struct _LE { struct _LE *Flink, *Blink; } LE;
 STATIC VOID LeInit (LE *H) { H->Flink = H->Blink = H; }
@@ -65,7 +89,7 @@ STATIC EFI_STATUS ReadFile (CHAR16 *Path, VOID **Buf, UINTN *Size)
   S = F->GetInfo (F, &gEfiFileInfoGuid, &InfoSz, Info);
   if (EFI_ERROR (S)) { F->Close (F); return S; }
   *Size = (UINTN)((EFI_FILE_INFO *)Info)->FileSize;
-  *Buf = AllocatePages (EFI_SIZE_TO_PAGES (*Size));
+  *Buf = LowPages (EFI_SIZE_TO_PAGES (*Size));
   if (*Buf == NULL) { F->Close (F); return EFI_OUT_OF_RESOURCES; }
   S = F->Read (F, Size, *Buf);
   F->Close (F);
@@ -96,7 +120,7 @@ STATIC VOID *QemuAcpiTables (VOID)
   struct { CHAR8 Name[56]; UINT8 *Data; UINT32 Size; } Blob[16]; UINTN Blobs = 0; CHAR8 Sig[4]; FWCFG_FILE F; VOID *Rsdp = NULL;
   FwCfgSelect (0); FwCfgRead (Sig, 4);
   if (CompareMem (Sig, "QEMU", 4) != 0 || !FwCfgFind ("etc/table-loader", &F)) return NULL;
-  UINT32 Count = F.Size / sizeof (TABLE_CMD); TABLE_CMD *Cmds = AllocatePool (F.Size);
+  UINT32 Count = F.Size / sizeof (TABLE_CMD); TABLE_CMD *Cmds = LowPool (F.Size);
   if (Cmds == NULL) return NULL;
   FwCfgSelect (F.Select); FwCfgRead (Cmds, F.Size);
   for (UINT32 i = 0; i < Count; i++) {
@@ -192,7 +216,7 @@ STATIC EFI_STATUS LoadPe (VOID *File, UINTN FileSize, NT_LDR_ENTRY *Out)
   if (gMapCount >= MAX_MAPS) return EFI_OUT_OF_RESOURCES;
   UINT32 Size = Nt->OptionalHeader.SizeOfImage, Pref = Nt->OptionalHeader.ImageBase;
   UINTN Pages = EFI_SIZE_TO_PAGES (Size);
-  EFI_PHYSICAL_ADDRESS Base = 0xFFFFFFFF;                  /* any physical page; the image is mapped at its virtual base */
+  EFI_PHYSICAL_ADDRESS Base = LOW_LIMIT - 1;               /* the image is mapped at its virtual base */
   EFI_STATUS S = gBS->AllocatePages (AllocateMaxAddress, EfiLoaderCode, Pages, &Base);
   if (EFI_ERROR (S)) return S;
   UINT32 Va = Pref;
@@ -342,7 +366,7 @@ STATIC UINTN HiveBootDrivers (VOID *Buf, UINTN Size, BOOT_SVC *Out, UINTN Max)
     Groups = AllocateZeroPool (L / 2 + 2); GroupLen = L / 2;
     for (UINT32 i = 0; i + 1 < L; i += 2) Groups[i / 2] = (CHAR8)D[i];
   }
-  UINT32 *Subs = AllocatePool (4 * 1024); INTN Ns = HiveSubkeys (&H, Svc, Subs, 1024);
+  UINT32 *Subs = LowPool (4 * 1024); INTN Ns = HiveSubkeys (&H, Svc, Subs, 1024);
   for (INTN i = 0; i < Ns && n < Max; i++) {
     UINT32 Start;
     BOOT_SVC *S = &Out[n]; SetMem (S, sizeof *S, 0);
@@ -382,7 +406,7 @@ STATIC NT_BOOTVID_EXT *gBootVid;
 STATIC UINT32 *gPde;
 STATIC EFI_STATUS NewPage (UINT32 **Out)
 {
-  EFI_PHYSICAL_ADDRESS T = 0xFFFFFFFF;
+  EFI_PHYSICAL_ADDRESS T = LOW_LIMIT - 1;
   if (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiRuntimeServicesData, 1, &T))) return EFI_OUT_OF_RESOURCES;
   SetMem ((VOID *)(UINTN)T, 4096, 0); *Out = (UINT32 *)(UINTN)T; return EFI_SUCCESS;
 }
@@ -418,7 +442,7 @@ STATIC EFI_STATUS MapOne (UINT32 Va, UINT32 Pa)
 
 STATIC EFI_STATUS BuildPageTables (VOID)
 {
-  EFI_PHYSICAL_ADDRESS A = 0xFFFFFFFF;
+  EFI_PHYSICAL_ADDRESS A = LOW_LIMIT - 1;
   if (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiRuntimeServicesData, 8, &A))) return EFI_OUT_OF_RESOURCES;
   UINT32 P = ((UINT32)A + 0x3FFF) & ~0x3FFFu;                 /* L1 is 16 KB, 16 KB aligned */
   gL1 = (UINT32 *)(UINTN)P; SetMem (gL1, 0x4000, 0);
@@ -431,13 +455,14 @@ STATIC EFI_STATUS BuildPageTables (VOID)
     UINTN Sz = 0, Key, Ds; UINT32 Ver;
     gBS->GetMemoryMap (&Sz, NULL, &Key, &Ds, &Ver);
     Sz += 8 * Ds;
-    EFI_MEMORY_DESCRIPTOR *M = AllocatePool (Sz);
+    EFI_MEMORY_DESCRIPTOR *M = LowPool (Sz);
     if (M && !EFI_ERROR (gBS->GetMemoryMap (&Sz, M, &Key, &Ds, &Ver))) {
       for (UINT8 *P = (UINT8 *)M; P < (UINT8 *)M + Sz; P += Ds) {
         EFI_MEMORY_DESCRIPTOR *E = (EFI_MEMORY_DESCRIPTOR *)P;
         UINT64 End = E->PhysicalStart + E->NumberOfPages * 4096;
         if (!IsRam (E)) continue;
-        if (End > 0x80000000ull) End = 0x80000000ull;
+        if (E->PhysicalStart >= LOW_LIMIT) continue;
+        if (End > LOW_LIMIT) End = LOW_LIMIT;
         for (UINT32 i = (UINT32)(E->PhysicalStart >> 20); i < (UINT32)((End + 0xFFFFF) >> 20); i++) gL1[i] = (i << 20) | L1_SECT_NORMAL;
       }
     }
@@ -483,28 +508,35 @@ STATIC VOID FlushDataCaches (VOID)
   __asm__ volatile ("mcr p15,2,%0,c0,c0,0\n dsb sy\n isb" :: "r"(0) : "memory");
 }
 
-/* The Scorpion's table walker does not see the L1 data cache, and NT does not clean its page tables. So cacheable memory is
- * write-through there: TEX remap keeps NT's attributes and gives them another meaning (n = TEX[0]:C:B; 0 strongly ordered,
- * 1 device, 4 non-cacheable, the others write-through). */
-STATIC VOID MakeMemoryWriteThrough (VOID)
+/* Memory types. Mm keeps software bits in TEX, so TEX remap has to be on: C B = 00 strongly ordered, 01 Device, 10 Normal not
+ * cached (write combining), 11 Normal cached. Cached means write through on the QSD8250 (the Scorpion's table walker does not see
+ * the L1 data cache, and NT does not clean its page tables) and write back elsewhere: the Cortex-A15 does not cache write-through memory at all. */
+STATIC VOID SetMemoryTypes (VOID)
 {
   UINT32 Sctlr;
-  __asm__ volatile ("mcr p15,0,%0,c10,c2,0\n mcr p15,0,%1,c10,c2,1\n isb" :: "r"(0x000BAAA4u), "r"(0xA0A0A0A0u) : "memory");
+  __asm__ volatile ("mcr p15,0,%0,c10,c2,0\n mcr p15,0,%1,c10,c2,1\n isb" :: "r"(0x000BAAA4u), "r"(IsQsd8250 () ? 0x80808080u : 0x40404040u) : "memory");
   __asm__ volatile ("mrc p15,0,%0,c1,c0,0" : "=r"(Sctlr));
-  Sctlr = (Sctlr | (1u << 28)) & ~(1u << 29);                  /* TRE on, AFE off */
+  Sctlr = (Sctlr | (1u << 28)) & ~((1u << 29) | (3u << 19) | 2u);  /* TRE on; AFE, WXN/UWXN and alignment checks off */
   __asm__ volatile ("mcr p15,0,%0,c1,c0,0\n isb" :: "r"(Sctlr) : "memory");
 }
 
-STATIC VOID InstallPageTables (VOID)
+/* The switch itself runs from a low page: the loader's own code and stack may lie anywhere */
+__asm__ (".pushsection .text.switch,\"ax\"\n .arm\n .balign 4\n SwitchCode:\n"      /* r0 TTBR0, r1 entry, r2 loader block, r3 stack */
+  " dsb\n mcr p15,0,r0,c2,c0,0\n mov r12,#0\n mcr p15,0,r12,c2,c0,2\n mov r0,#1\n mcr p15,0,r0,c3,c0,0\n mcr p15,0,r12,c13,c0,1\n isb\n"
+  " mcr p15,0,r12,c8,c7,0\n mcr p15,0,r12,c7,c5,0\n mcr p15,0,r12,c7,c5,6\n dsb\n isb\n mov sp,r3\n mov r0,r2\n mov lr,#0\n bx r1\n"
+  "SwitchEnd:\n .popsection\n");
+extern UINT8 SwitchCode[], SwitchEnd[];
+STATIC UINT8 *gSwitch;                                       /* one page of code, then the stack */
+#define SWITCH_PAGES 9
+
+STATIC VOID InstallPageTables (UINT32 Entry, VOID *Block)
 {
   __asm__ volatile ("cpsid if" ::: "memory");
+  CopyMem (gSwitch, SwitchCode, SwitchEnd - SwitchCode);
   FlushDataCaches ();
-  if (IsQsd8250 ()) MakeMemoryWriteThrough ();
-  UINT32 Ttbr = (UINT32)(UINTN)gL1 | 0x4A;      /* inner/outer write-back */
-  __asm__ volatile (
-    "dsb\n mcr p15,0,%0,c2,c0,0\n mcr p15,0,%1,c2,c0,2\n mcr p15,0,%2,c3,c0,0\n"
-    "mcr p15,0,%1,c13,c0,1\n isb\n mcr p15,0,%1,c8,c7,0\n mcr p15,0,%1,c7,c5,0\n mcr p15,0,%1,c7,c5,6\n dsb\n isb\n" :: "r"(Ttbr), "r"(0), "r"(1) : "memory");
-  FlushDataCaches ();
+  SetMemoryTypes (); FlushDataCaches ();
+  __asm__ volatile ("mcr p15,0,%0,c7,c5,0\n dsb\n isb" :: "r"(0) : "memory");
+  ((VOID (*)(UINT32, UINT32, VOID *, VOID *))(UINTN)gSwitch) ((UINT32)(UINTN)gL1 | 0x4A, Entry, Block, gSwitch + SWITCH_PAGES * 4096);
 }
 
 /* ---- memory descriptors (replaces INT 15h/E820) ---- */
@@ -527,7 +559,7 @@ STATIC EFI_STATUS BuildMemory (LE *Head, NT_MDL *Pool, UINTN PoolMax, UINTN *Map
 {
   UINTN Sz = 0, Key, Ds; UINT32 Ver; EFI_MEMORY_DESCRIPTOR *Map, *D; NT_MDL *Last = NULL; UINTN n = 0;
   gBS->GetMemoryMap (&Sz, NULL, &Key, &Ds, &Ver);
-  Sz += 8 * Ds; Map = AllocatePool (Sz);
+  Sz += 8 * Ds; Map = LowPages (EFI_SIZE_TO_PAGES (Sz));
   if (Map == NULL) return EFI_OUT_OF_RESOURCES;
   UINTN Got = Sz;
   EFI_STATUS S = gBS->GetMemoryMap (&Got, Map, &Key, &Ds, &Ver);
@@ -545,7 +577,7 @@ STATIC EFI_STATUS BuildMemory (LE *Head, NT_MDL *Pool, UINTN PoolMax, UINTN *Map
   return EFI_SUCCESS;
 }
 
-STATIC CHAR8 *Dup (CONST CHAR8 *S) { UINTN L = AsciiStrLen (S) + 1; CHAR8 *R = AllocatePool (L); CopyMem (R, S, L); return R; }
+STATIC CHAR8 *Dup (CONST CHAR8 *S) { UINTN L = AsciiStrLen (S) + 1; CHAR8 *R = LowPool (L); CopyMem (R, S, L); return R; }
 
 /* The ESP only carries the EFI boot files and BOOT.INI; the NT system volume is a separate partition.  Find the
  * file system that holds <NtPath>\SYSTEM32\NTOSKRNL.EXE and make it the root for everything that follows. */
@@ -714,8 +746,8 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
       if (EFI_ERROR (ReadFile (Tmp, &Fb[k], &Fs[k]))) { Fb[k] = NULL; Fs[k] = 0; }
       Tot += (Fs[k] + 15) & ~15u;
     }
-    EFI_PHYSICAL_ADDRESS NA = 0;
-    if (Tot && !EFI_ERROR (gBS->AllocatePages (AllocateAnyPages, EfiPalCode, (Tot + 4095) >> 12, &NA))) {
+    EFI_PHYSICAL_ADDRESS NA = LOW_LIMIT - 1;
+    if (Tot && !EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiPalCode, (Tot + 4095) >> 12, &NA))) {
       UINT8 *P = (UINT8 *)(UINTN)NA; SetMem (P, ((Tot + 4095) >> 12) << 12, 0);
       VOID **Dst[3] = { &Nls->Ansi, &Nls->Oem, &Nls->UnicodeCase }; UINT32 *Ln[3] = { &Nls->AnsiLen, &Nls->OemLen, &Nls->CaseLen };
       for (UINTN k = 0; k < 3; k++) { if (Fb[k]) CopyMem (P, Fb[k], Fs[k]); *Dst[k] = P; *Ln[k] = (UINT32)Fs[k]; P += (Fs[k] + 15) & ~15u; }
@@ -727,6 +759,9 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
   B->NtBootPathName = Dup2 (NtPath, AsciiStrLen (NtPath) + 1); AsciiStrCatS (B->NtBootPathName, AsciiStrLen (NtPath) + 2, "\\");
   B->NtHalPathName = Dup ("\\"); B->LoadOptions = Opts;
 
+  { EFI_PHYSICAL_ADDRESS A = LOW_LIMIT - 1;                    /* loader code: the firmware may map data pages no-execute */
+    S = gBS->AllocatePages (AllocateMaxAddress, EfiLoaderCode, SWITCH_PAGES, &A); if (EFI_ERROR (S)) return S;
+    gSwitch = (UINT8 *)(UINTN)A; }
   S = BuildPageTables (); if (EFI_ERROR (S)) { Print (L"page tables: %r\n", S); return S; }
   Print (L"page tables: L1 @0x%08x, %u image mappings\n", (UINT32)(UINTN)gL1, (UINT32)gMapCount);
   Print (L"handoff: ExitBootServices, jumping to kernel (entry 0x%08x, LoaderBlock 0x%08x)...\n", K->EntryPoint, (UINT32)(UINTN)B);
@@ -740,8 +775,6 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
     if (!EFI_ERROR (S)) S = gBS->ExitBootServices (Image, Key);
     if (EFI_ERROR (S)) return S;
   }
-  InstallPageTables ();
-  __asm__ volatile ("cpsid if" ::: "memory");
-  ((VOID (*)(NT_LPB *))(UINTN)K->EntryPoint) (B);   /* KiSystemStartup(LoaderBlock); thumb bit is in the entry address */
+  InstallPageTables (K->EntryPoint, B);              /* KiSystemStartup(LoaderBlock); thumb bit is in the entry address */
   for (;;) ;
 }
