@@ -196,7 +196,7 @@ STATIC VOID InitBootVideo (NT_BOOTVID_EXT *E)
 #define MAX_MAPS 64
 STATIC struct { UINT32 Va, Pa, Pages; } gMaps[MAX_MAPS];
 STATIC UINTN gMapCount;
-STATIC UINT32 gNextVa = 0x90000000;
+STATIC UINT32 gNextVa = 0x80740000;
 
 STATIC BOOLEAN VaFree (UINT32 Va, UINT32 Pages)
 {
@@ -220,7 +220,7 @@ STATIC EFI_STATUS LoadPe (VOID *File, UINTN FileSize, NT_LDR_ENTRY *Out)
   EFI_STATUS S = gBS->AllocatePages (AllocateMaxAddress, EfiLoaderCode, Pages, &Base);
   if (EFI_ERROR (S)) return S;
   UINT32 Va = Pref;
-  if (!VaFree (Va, (UINT32)Pages)) { Va = gNextVa; gNextVa += ((UINT32)Pages + 16) * 4096; }
+  if (!VaFree (Va, (UINT32)Pages)) { Va = gNextVa; gNextVa += (((UINT32)Pages + 31) & ~15u) * 4096; if (gNextVa > 0x80800000) return EFI_OUT_OF_RESOURCES; }   /* boot images live below 0x80800000 */
   UINT8 *Img = (UINT8 *)(UINTN)Base;
   SetMem (Img, Pages * 4096, 0);
   CopyMem (Img, File, Nt->OptionalHeader.SizeOfHeaders);
@@ -291,6 +291,23 @@ STATIC UINT32 FindExport (NT_LDR_ENTRY *M, CONST CHAR8 *Name, UINT32 Ordinal)
   return 0;
 }
 
+/* a driver that is only a library for others (battc.sys ...): BlLoadImageEx for an import that is not loaded yet. The kernel calls its DllInitialize */
+STATIC LE *gLoadOrder; STATIC CHAR16 gDrvDir[192];
+STATIC NT_LDR_ENTRY *LoadDependency (CONST CHAR8 *Dll)
+{
+  CHAR16 Path[260]; VOID *Buf; UINTN Size; NT_LDR_ENTRY *E;
+  if (gModCount == MAX_MODS) return NULL;
+  UnicodeSPrint (Path, sizeof Path, L"%s\\%a", gDrvDir, Dll);
+  if (EFI_ERROR (ReadFile (Path, &Buf, &Size))) return NULL;
+  Print (L"  %s (library)\n", Path);
+  E = AllocateZeroPool (sizeof *E);
+  if (EFI_ERROR (LoadPe (Buf, Size, E))) return NULL;
+  E->FullDllName = MakeUstr (Path); E->BaseDllName = MakeUstr (BaseName (Path)); E->Flags |= 0x00800000;   /* LDRP_DRIVER_DEPENDENT_DLL */
+  ToAscii (BaseName (Path), gMods[gModCount].Name, 48); gMods[gModCount++].E = E;
+  LeInsertTail (gLoadOrder, &E->InLoadOrderLinks);
+  return E;
+}
+
 /* BlScanImportDescriptorTable equivalent: bind every import thunk to an export of an already loaded module */
 STATIC UINTN ResolveImports (NT_LDR_ENTRY *M, CONST CHAR8 *Who)
 {
@@ -301,6 +318,7 @@ STATIC UINTN ResolveImports (NT_LDR_ENTRY *M, CONST CHAR8 *Who)
   for (PE_IMPDESC *I = (VOID *)(B + Dd->VirtualAddress); I->Name; I++) {
     CHAR8 *Dll = (CHAR8 *)(B + I->Name); NT_LDR_ENTRY *Src = NULL;
     for (UINTN k = 0; k < gModCount; k++) if (AsciiStriCmp (gMods[k].Name, Dll) == 0) Src = gMods[k].E;
+    if (!Src) Src = LoadDependency (Dll);
     UINT32 *T = (VOID *)(B + (I->OrigFirstThunk ? I->OrigFirstThunk : I->FirstThunk)), *Iat = (VOID *)(B + I->FirstThunk);
     for (; *T; T++, Iat++) {
       UINT32 A = 0;
@@ -769,6 +787,7 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
     LeInsertTail (&B->BootDriverListHead, &Bd->Link);
   }
   Print (L"imports:\n");
+  gLoadOrder = &B->LoadOrderListHead; StrCpyS (gDrvDir, ARRAY_SIZE (gDrvDir), DrvDir);
   for (UINTN i = 0; i < gModCount; i++) { ToAscii (L"", Who, 1); if (ResolveImports (gMods[i].E, gMods[i].Name)) return EFI_LOAD_ERROR; }
 
   Print (L"system hive / nls:\n");
