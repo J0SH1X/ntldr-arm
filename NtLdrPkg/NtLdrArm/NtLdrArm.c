@@ -193,10 +193,9 @@ STATIC VOID InitBootVideo (NT_BOOTVID_EXT *E)
 #define PUT(w0,w1,v) do { (w0) = (UINT16)(((w0) & 0xFBF0) | (((v)>>12)&0xF) | ((((v)>>11)&1)<<10)); \
                           (w1) = (UINT16)(((w1) & 0x8F00) | ((((v)>>8)&7)<<12) | ((v)&0xFF)); } while (0)
 
-#define MAX_MAPS 64
+#define MAX_MAPS 192
 STATIC struct { UINT32 Va, Pa, Pages; } gMaps[MAX_MAPS];
 STATIC UINTN gMapCount;
-STATIC UINT32 gNextVa = 0x80740000;
 
 STATIC BOOLEAN VaFree (UINT32 Va, UINT32 Pages)
 {
@@ -220,7 +219,10 @@ STATIC EFI_STATUS LoadPe (VOID *File, UINTN FileSize, NT_LDR_ENTRY *Out)
   EFI_STATUS S = gBS->AllocatePages (AllocateMaxAddress, EfiLoaderCode, Pages, &Base);
   if (EFI_ERROR (S)) return S;
   UINT32 Va = Pref;
-  if (!VaFree (Va, (UINT32)Pages)) { Va = gNextVa; gNextVa += (((UINT32)Pages + 31) & ~15u) * 4096; if (gNextVa > 0x80800000) return EFI_OUT_OF_RESOURCES; }   /* boot images live below 0x80800000 */
+  if (!VaFree (Va, (UINT32)Pages)) {                       /* drivers have no address of their own: the first gap above the HAL; boot images live below 0x80800000 */
+    for (Va = 0x80410000; Va + Pages * 4096 <= 0x80800000 && !VaFree (Va, (UINT32)Pages + 1); Va += 4096) ;
+    if (Va + Pages * 4096 > 0x80800000) { Print (L"  no address space for %u pages\n", (UINT32)Pages); return EFI_OUT_OF_RESOURCES; }
+  }
   UINT8 *Img = (UINT8 *)(UINTN)Base;
   SetMem (Img, Pages * 4096, 0);
   CopyMem (Img, File, Nt->OptionalHeader.SizeOfHeaders);
@@ -262,7 +264,7 @@ STATIC EFI_STATUS LoadPe (VOID *File, UINTN FileSize, NT_LDR_ENTRY *Out)
 
 
 /* ---- loaded-module table + string helpers ---- */
-#define MAX_MODS 32
+#define MAX_MODS 128
 STATIC struct { NT_LDR_ENTRY *E; CHAR8 Name[48]; } gMods[MAX_MODS];
 STATIC UINTN gModCount;
 
