@@ -34,3 +34,5 @@
 
 [Guids]
   gEfiFileInfoGuid
+  gEfiSmbiosTableGuid
+  gEfiSmbios3TableGuid

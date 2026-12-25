@@ -17,6 +17,8 @@
 #include <Protocol/LoadedImage.h>
 #include <Protocol/BlockIo.h>
 #include <Guid/Acpi.h>
+#include <Guid/SmBios.h>
+#include <IndustryStandard/SmBios.h>
 #include <Library/IoLib.h>
 #include <Protocol/GraphicsOutput.h>
 #include <Guid/FileInfo.h>
@@ -98,6 +100,20 @@ STATIC EFI_STATUS ReadFile (CHAR16 *Path, VOID **Buf, UINTN *Size)
 
 /* ARC disk information: MBR signature + checksum of every physical disk */
 STATIC BOOLEAN IsQsd8250 (VOID);
+/* the header of the SMBIOS table, copied into pool. A firmware may have the 64-bit header of SMBIOS 3 only: NT knows the one of version 2 */
+STATIC VOID *SmbiosHeader (VOID)
+{
+  SMBIOS_TABLE_ENTRY_POINT *E, *N = AllocateZeroPool (sizeof *N); SMBIOS_TABLE_3_0_ENTRY_POINT *E3;
+  if (!EFI_ERROR (EfiGetSystemConfigurationTable (&gEfiSmbiosTableGuid, (VOID **)&E))) CopyMem (N, E, sizeof *N);
+  else if (!EFI_ERROR (EfiGetSystemConfigurationTable (&gEfiSmbios3TableGuid, (VOID **)&E3)) && E3->TableMaximumSize <= 0xFFFF && E3->TableAddress < BASE_4GB) {
+    CopyMem (N->AnchorString, "_SM_", 4); CopyMem (N->IntermediateAnchorString, "_DMI_", 5); N->EntryPointLength = sizeof *N;
+    N->MajorVersion = E3->MajorVersion; N->MinorVersion = E3->MinorVersion; N->TableLength = (UINT16)E3->TableMaximumSize; N->TableAddress = (UINT32)E3->TableAddress;
+    N->IntermediateChecksum = CalculateCheckSum8 ((UINT8 *)N + 16, sizeof *N - 16);
+    N->EntryPointStructureChecksum = CalculateCheckSum8 ((UINT8 *)N, sizeof *N);
+  } else return NULL;
+  Print (L"  SMBIOS: %u bytes at 0x%08x\n", N->TableLength, N->TableAddress);
+  return N;
+}
 /* ---- ACPI tables of QEMU's virt machine: its 32-bit firmware does not install them, so take them from fw_cfg the way
    edk2's QemuFwCfgAcpiPlatformDxe does (etc/table-loader is a small script: allocate, add pointer, add checksum) ---- */
 #define FWCFG_BASE 0x09020000u
@@ -710,6 +726,7 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
       if (Rsdp != NULL) { X[24] = 0x49504341; X[25] = (UINT32)(UINTN)Rsdp; }
       Print (L"  ACPI: RSDP at 0x%08x\n", X[25]);
     }
+    X[12] = (UINT32)(UINTN)SmbiosHeader ();              /* SMBiosEPSHeader: name of the processor, BIOS version */
     {                                                    /* 'TIME': seconds since 1970, for HALs that cannot reach their clock */
       EFI_TIME T;
       if (!EFI_ERROR (gST->RuntimeServices->GetTime (&T, NULL)) && T.Year >= 1970 && T.Month >= 1) {
