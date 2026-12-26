@@ -19,7 +19,9 @@
 #include <Guid/Acpi.h>
 #include <Guid/SmBios.h>
 #include <IndustryStandard/SmBios.h>
+#include <IndustryStandard/Acpi60.h>
 #include <Library/IoLib.h>
+#include <Library/DevicePathLib.h>
 #include <Protocol/GraphicsOutput.h>
 #include <Guid/FileInfo.h>
 #include <IndustryStandard/PeImage.h>
@@ -30,11 +32,25 @@
  * system process (ntdll) and, from 2 GB on, kernel space. The firmware hands memory out from the top, which on a machine with
  * more than 1 GB is out of reach. So nothing here comes from the firmware's pool. */
 #define LOW_LIMIT 0x60000000u
+/* A machine without RAM down there (Tegra 3: all of it from 2 GB on): the kernel sees the first 512 MB of the RAM at HIGH_VA instead.
+ * The loader uses the same addresses from the start (MapWindow puts them into the firmware's page table), so pointers need no translation.
+ * Pointers in what the kernel gets are virtual; page tables, images (PhysBase) and memory descriptors are physical. */
+#define HIGH_RAM  0x80000000u
+#define HIGH_VA   0x20000000u
+#define HIGH_SIZE 0x20000000u
+STATIC UINT32 gBias;                                       /* physical - virtual */
+#define PhysLimit() (gBias ? HIGH_RAM + HIGH_SIZE : LOW_LIMIT)
+STATIC EFI_STATUS LowAllocate (EFI_MEMORY_TYPE Type, UINTN Pages, EFI_PHYSICAL_ADDRESS *Pa)
+{
+  *Pa = PhysLimit () - 1;
+  if (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, Type, Pages, Pa))) return EFI_OUT_OF_RESOURCES;
+  return gBias && *Pa < HIGH_RAM ? EFI_OUT_OF_RESOURCES : EFI_SUCCESS;
+}
 STATIC VOID *LowPages (UINTN Pages)
 {
-  EFI_PHYSICAL_ADDRESS A = LOW_LIMIT - 1;
+  EFI_PHYSICAL_ADDRESS A;
   if (Pages == 0) Pages = 1;
-  return EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiLoaderData, Pages, &A)) ? NULL : (VOID *)(UINTN)A;
+  return EFI_ERROR (LowAllocate (EfiLoaderData, Pages, &A)) ? NULL : (VOID *)(UINTN)((UINT32)A - gBias);
 }
 STATIC VOID *LowPool (UINTN Size)                          /* never freed: the kernel takes it all back later */
 {
@@ -93,7 +109,7 @@ STATIC EFI_STATUS ReadFile (CHAR16 *Path, VOID **Buf, UINTN *Size)
   *Size = (UINTN)((EFI_FILE_INFO *)Info)->FileSize;
   *Buf = LowPages (EFI_SIZE_TO_PAGES (*Size));
   if (*Buf == NULL) { F->Close (F); return EFI_OUT_OF_RESOURCES; }
-  S = F->Read (F, Size, *Buf);
+  S = F->Read (F, Size, (UINT8 *)*Buf + gBias);              /* the firmware may give the address to a DMA engine */
   F->Close (F);
   return S;
 }
@@ -113,6 +129,67 @@ STATIC VOID *SmbiosHeader (VOID)
   } else return NULL;
   Print (L"  SMBIOS: %u bytes at 0x%08x\n", N->TableLength, N->TableAddress);
   return N;
+}
+/* ---- the board: what the firmware's device tree says ("compatible" of its root, the most exact name first) ---- */
+STATIC CHAR8 gBoard[256] = "";                       /* all the names, each with its 0; none: a firmware without a device tree */
+STATIC UINTN gBoardSize = 0;
+STATIC UINT32 FdtWord (CONST UINT8 *P) { return (UINT32)P[0] << 24 | P[1] << 16 | P[2] << 8 | P[3]; }
+STATIC VOID FindBoard (VOID)
+{
+  STATIC EFI_GUID Guid = { 0xb1b621d5, 0xf19c, 0x41a5, { 0x83, 0x0b, 0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0 } };
+  UINT8 *T;
+  if (EFI_ERROR (EfiGetSystemConfigurationTable (&Guid, (VOID **)&T)) || FdtWord (T) != 0xD00DFEED) return;
+  UINT8 *End = T + FdtWord (T + 4), *P = T + FdtWord (T + 8); CONST CHAR8 *Names = (CHAR8 *)T + FdtWord (T + 12);
+  for (UINTN Depth = 0; P + 12 <= End; ) {
+    UINT32 Token = FdtWord (P); P += 4;
+    if (Token == 4) continue;                         /* nothing */
+    if (Token == 1 && Depth++ == 0) { P += (AsciiStrLen ((CHAR8 *)P) + 4) & ~(UINTN)3; continue; }
+    if (Token != 3) return;                           /* the properties of the root come before its first child */
+    UINT32 Size = FdtWord (P);
+    if (AsciiStrCmp (Names + FdtWord (P + 4), "compatible") == 0) {
+      if (Size == 0 || Size > sizeof gBoard || P[8 + Size - 1] != 0) return;
+      CopyMem (gBoard, P + 8, gBoardSize = Size);
+      Print (L"board: %a\n", gBoard);
+      return;
+    }
+    P += 8 + ((Size + 3) & ~3u);
+  }
+}
+/* ---- ACPI tables of a board whose firmware has none: \\ACPI\\<name of the board>.aml on the boot volume, one table after the other (FADT, MADT, DSDT, ...).
+   The pointers between them are made here ---- */
+STATIC VOID *BoardAcpiTables (VOID)
+{
+  UINT8 *File = NULL; UINTN Size = 0, i, Used = 0; EFI_PHYSICAL_ADDRESS Pa; CHAR16 Path[96];
+  for (i = 0; i < gBoardSize && File == NULL; i += AsciiStrLen (gBoard + i) + 1) {
+    UnicodeSPrint (Path, sizeof Path, L"\\ACPI\\%a.aml", gBoard + i);
+    if (EFI_ERROR (ReadFile (Path, (VOID **)&File, &Size))) File = NULL;
+  }
+  if (File == NULL || Size > SIZE_64KB || EFI_ERROR (gBS->AllocatePages (AllocateAnyPages, EfiACPIReclaimMemory, EFI_SIZE_TO_PAGES (Size + SIZE_4KB), &Pa)) || Pa >= BASE_4GB) return NULL;
+  UINT8 *M = (UINT8 *)(UINTN)Pa; SetMem (M, Size + SIZE_4KB, 0);
+  EFI_ACPI_DESCRIPTION_HEADER *X = (EFI_ACPI_DESCRIPTION_HEADER *)(M + 64), *Fadt = NULL, *Dsdt = NULL;     /* RSDP, XSDT, then the tables */
+  UINT64 *Entry = (UINT64 *)(X + 1); UINTN Count = 0;
+  Used = 512;
+  for (i = 0; i + sizeof *X <= Size && Count < 32; ) {
+    EFI_ACPI_DESCRIPTION_HEADER *H = (EFI_ACPI_DESCRIPTION_HEADER *)(M + Used); UINT32 Length;
+    CopyMem (&Length, File + i + 4, 4);
+    if (Length < sizeof *X || Length > Size - i || Used + Length > Size + SIZE_4KB) { Print (L"  %s: not a list of tables\n", Path); return NULL; }
+    CopyMem (H, File + i, Length); i += Length; Used = (Used + Length + 15) & ~(UINTN)15;
+    if (H->Signature == EFI_ACPI_6_0_DIFFERENTIATED_SYSTEM_DESCRIPTION_TABLE_SIGNATURE) { Dsdt = H; continue; }
+    if (H->Signature == EFI_ACPI_6_0_FIXED_ACPI_DESCRIPTION_TABLE_SIGNATURE) Fadt = H;
+    WriteUnaligned64 (Entry + Count++, (UINTN)H);
+  }
+  if (Fadt == NULL || Dsdt == NULL || Fadt->Length < sizeof (EFI_ACPI_6_0_FIXED_ACPI_DESCRIPTION_TABLE)) { Print (L"  %s: no FADT or DSDT\n", Path); return NULL; }
+  ((EFI_ACPI_6_0_FIXED_ACPI_DESCRIPTION_TABLE *)Fadt)->Dsdt = (UINT32)(UINTN)Dsdt;
+  WriteUnaligned64 ((UINT64 *)&((EFI_ACPI_6_0_FIXED_ACPI_DESCRIPTION_TABLE *)Fadt)->XDsdt, (UINTN)Dsdt);
+  Fadt->Checksum = 0; Fadt->Checksum = CalculateCheckSum8 ((UINT8 *)Fadt, Fadt->Length);
+  X->Signature = EFI_ACPI_6_0_EXTENDED_SYSTEM_DESCRIPTION_TABLE_SIGNATURE; X->Length = (UINT32)(sizeof *X + Count * 8); X->Revision = 1;
+  CopyMem (X->OemId, Fadt->OemId, 6); X->OemTableId = Fadt->OemTableId; X->Checksum = CalculateCheckSum8 ((UINT8 *)X, X->Length);
+  EFI_ACPI_6_0_ROOT_SYSTEM_DESCRIPTION_POINTER *Rsdp = (VOID *)M;
+  Rsdp->Signature = EFI_ACPI_6_0_ROOT_SYSTEM_DESCRIPTION_POINTER_SIGNATURE; Rsdp->Revision = 2; Rsdp->Length = sizeof *Rsdp; Rsdp->XsdtAddress = (UINTN)X;
+  CopyMem (Rsdp->OemId, Fadt->OemId, 6);
+  Rsdp->Checksum = CalculateCheckSum8 ((UINT8 *)Rsdp, 20); Rsdp->ExtendedChecksum = CalculateCheckSum8 ((UINT8 *)Rsdp, sizeof *Rsdp);
+  Print (L"  ACPI: %s\n", Path);
+  return Rsdp;
 }
 /* ---- ACPI tables of QEMU's virt machine: its 32-bit firmware does not install them, so take them from fw_cfg the way
    edk2's QemuFwCfgAcpiPlatformDxe does (etc/table-loader is a small script: allocate, add pointer, add checksum) ---- */
@@ -192,6 +269,105 @@ STATIC VOID BuildArcDisks (LE *Head)
   FreePool (H);
 }
 
+/* ---- RAM disk: the disk the loader was started from, for a machine whose USB ports the kernel cannot use yet. virtdisk.sys reads and writes it ---- */
+#define RAMDISK_PIECES 32
+typedef struct { UINT32 Sectors, Pieces; struct { UINT32 Base, Sectors; } Piece[RAMDISK_PIECES]; } RAMDISK;
+STATIC RAMDISK gRamDisk;
+STATIC VOID *RamDiskCopy (VOID) { RAMDISK *R = LowPool (sizeof *R); CopyMem (R, &gRamDisk, sizeof *R); return R; }
+
+/* "ramdisk=<hex address>" on the loader's command line: the whole disk is there already (U-Boot got it over USB); it stays where it is */
+STATIC UINT32 RamDiskAddress (EFI_LOADED_IMAGE_PROTOCOL *Li)
+{
+  CHAR16 *O = Li->LoadOptions; UINTN N = Li->LoadOptionsSize / 2;
+  if (O == NULL) return 0;
+  for (UINTN i = 0; i + 8 < N; i++)
+    if (CompareMem (O + i, L"ramdisk=", 16) == 0) {
+      UINT32 V = 0;
+      for (i += 8; i < N; i++) {
+        CHAR16 C = O[i];
+        if (C >= '0' && C <= '9') V = V << 4 | (C - '0'); else if (C >= 'a' && C <= 'f') V = V << 4 | (C - 'a' + 10); else break;
+      }
+      return V;
+    }
+  return 0;
+}
+
+STATIC EFI_STATUS UseRamDisk (UINT32 At)
+{
+  UINT32 *Header = (UINT32 *)(UINTN)(At + 512); EFI_PHYSICAL_ADDRESS A = At;
+  if ((At & 0xFFF) != 0 || CompareMem (Header, "EFI PART", 8) != 0) return EFI_NOT_FOUND;
+  UINT64 Backup = *(UINT64 *)&Header[8];
+  if (Backup < 64 || Backup >= 0x400000 || At + ((Backup + 1) << 9) > 0xFFD00000u) return EFI_BAD_BUFFER_SIZE;
+  UINTN Pages = (UINTN)(Backup + 8) >> 3;                    /* and 2 MB behind it: the HAL's log, which can be read after a reset; whatever the one who loaded the disk
+                                                                put there for the HAL (a U-Boot to go back to), and at the end the USB debugger's buffers */
+  EFI_STATUS S = gBS->AllocatePages (AllocateAddress, EfiACPIMemoryNVS, Pages + 512, &A); if (EFI_ERROR (S)) return S;
+  SetMem ((UINT8 *)(UINTN)At + Pages * 4096, 0x100000, 0); *(UINT32 *)(UINTN)(At + Pages * 4096) = 0x474F4C58;       /* 'XLOG' */
+  gBS->SetWatchdogTimer (0, 0, 0, NULL);
+  gRamDisk.Pieces = 1; gRamDisk.Piece[0].Base = At; gRamDisk.Piece[0].Sectors = gRamDisk.Sectors = (UINT32)Backup + 1;
+  Print (L"disk in memory at 0x%08x: %u MB\n", At, gRamDisk.Sectors >> 11);
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS LoadRamDisk (EFI_HANDLE Partition)
+{
+  EFI_HANDLE *H, Disk = NULL; UINTN N = 0, Best = 0; EFI_BLOCK_IO_PROTOCOL *Bio = NULL; EFI_DEVICE_PATH_PROTOCOL *Pp, *Dp; EFI_STATUS S;
+  UINT32 Sector[128], Sectors = 0;
+  /* the whole disk of the boot partition: the longest device path that is the beginning of the partition's */
+  S = gBS->HandleProtocol (Partition, &gEfiDevicePathProtocolGuid, (VOID **)&Pp); if (EFI_ERROR (S)) return S;
+  S = gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &N, &H); if (EFI_ERROR (S)) return S;
+  for (UINTN i = 0; i < N; i++) {
+    EFI_BLOCK_IO_PROTOCOL *B;
+    if (EFI_ERROR (gBS->HandleProtocol (H[i], &gEfiBlockIoProtocolGuid, (VOID **)&B)) || B->Media->LogicalPartition || !B->Media->MediaPresent) continue;
+    if (EFI_ERROR (gBS->HandleProtocol (H[i], &gEfiDevicePathProtocolGuid, (VOID **)&Dp))) continue;
+    UINTN L = GetDevicePathSize (Dp) - END_DEVICE_PATH_LENGTH;
+    if (L <= Best || L >= GetDevicePathSize (Pp) || CompareMem (Dp, Pp, L) != 0) continue;
+    Best = L; Disk = H[i]; Bio = B;
+  }
+  if (Disk == NULL) return EFI_NOT_FOUND;
+  if (Bio->Media->BlockSize != 512) return EFI_UNSUPPORTED;
+  /* as much of it as its GPT says is in use: the stick is larger than the image that was written to it */
+  S = Bio->ReadBlocks (Bio, Bio->Media->MediaId, 1, 512, Sector); if (EFI_ERROR (S)) return S;
+  if (CompareMem (Sector, "EFI PART", 8) != 0) return EFI_UNSUPPORTED;
+  UINT64 Backup = *(UINT64 *)&Sector[8];                      /* the header's AlternateLBA: the last sector of the image */
+  if (Backup < 64 || Backup > Bio->Media->LastBlock || Backup >= 0x400000) { Print (L"  disk is too large for memory (%lu sectors)\n", Backup); return EFI_BAD_BUFFER_SIZE; }
+  Sectors = (UINT32)Backup + 1;
+  Print (L"loading the disk into memory: %u MB\n", Sectors >> 11);
+  gBS->SetWatchdogTimer (0, 0, 0, NULL);                      /* the firmware resets after 5 minutes otherwise; a USB stick may need longer */
+  /* what is free above the window first, in pieces: the kernel needs low pages of the window itself for the images */
+  UINT32 Left = Sectors, Lba = 0, Try = (Sectors + 7) >> 3;    /* pages */
+  while (Left != 0) {
+    EFI_PHYSICAL_ADDRESS A = 0xFFFFFFFFu; UINT32 Need = (Left + 7) >> 3;
+    if (gRamDisk.Pieces == RAMDISK_PIECES) return EFI_OUT_OF_RESOURCES;
+    if (Try > Need) Try = Need;
+    while (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiACPIMemoryNVS, Try, &A)) || (gBias && A < HIGH_RAM)) {
+      if (gBias && A < HIGH_RAM) gBS->FreePages (A, Try);
+      A = 0xFFFFFFFFu; Try /= 2; if (Try < 256) return EFI_OUT_OF_RESOURCES;
+    }
+    UINT32 Got = Try * 8 < Left ? Try * 8 : Left;
+    gRamDisk.Piece[gRamDisk.Pieces].Base = (UINT32)A; gRamDisk.Piece[gRamDisk.Pieces++].Sectors = Got;
+    for (UINT32 Done = 0; Done < Got;) {
+      UINT32 Now = Got - Done < 2048 ? Got - Done : 2048;
+      S = Bio->ReadBlocks (Bio, Bio->Media->MediaId, Lba + Done, Now * 512, (UINT8 *)(UINTN)A + Done * 512); if (EFI_ERROR (S)) return S;
+      Done += Now;
+      if (((Lba + Done) & 0x1FFFF) < Now) Print (L"  %u MB\n", (Lba + Done) >> 11);
+    }
+    Lba += Got; Left -= Got;
+  }
+  gRamDisk.Sectors = Sectors;
+  Print (L"  %u pieces, first at 0x%08x\n", gRamDisk.Pieces, gRamDisk.Piece[0].Base);
+  return EFI_SUCCESS;
+}
+
+STATIC VOID AddRamDisk (LE *Head)
+{
+  UINT32 *Sector = (UINT32 *)(UINTN)gRamDisk.Piece[0].Base, Sum = 0; NT_ARC_DISK *D = AllocateZeroPool (sizeof *D);
+  for (UINTN k = 0; k < 128; k++) Sum += Sector[k];
+  D->Signature = Sector[110]; D->CheckSum = 0 - Sum; D->ArcName = AllocateZeroPool (64); AsciiSPrint (D->ArcName, 64, "multi(0)disk(0)rdisk(0)"); D->ValidPartitionTable = 1;
+  D->IsGpt = 1; CopyMem (D->GptSignature, (UINT8 *)Sector + 512 + 56, 16);
+  LeInit (Head); LeInsertTail (Head, &D->ListEntry);
+  Print (L"  rdisk(0): %u blocks in memory\n", gRamDisk.Sectors);
+}
+
 /* ---- boot video (replaces INT 10h) ---- */
 STATIC VOID InitBootVideo (NT_BOOTVID_EXT *E)
 {
@@ -231,8 +407,8 @@ STATIC EFI_STATUS LoadPe (VOID *File, UINTN FileSize, NT_LDR_ENTRY *Out)
   if (gMapCount >= MAX_MAPS) return EFI_OUT_OF_RESOURCES;
   UINT32 Size = Nt->OptionalHeader.SizeOfImage, Pref = Nt->OptionalHeader.ImageBase;
   UINTN Pages = EFI_SIZE_TO_PAGES (Size);
-  EFI_PHYSICAL_ADDRESS Base = LOW_LIMIT - 1;               /* the image is mapped at its virtual base */
-  EFI_STATUS S = gBS->AllocatePages (AllocateMaxAddress, EfiLoaderCode, Pages, &Base);
+  EFI_PHYSICAL_ADDRESS Base;                               /* the image is mapped at its virtual base */
+  EFI_STATUS S = LowAllocate (EfiLoaderCode, Pages, &Base);
   if (EFI_ERROR (S)) return S;
   UINT32 Va = Pref;
   if (!VaFree (Va, (UINT32)Pages)) {                       /* drivers have no address of their own: the first gap above the HAL; boot images live below 0x80800000 */
@@ -442,8 +618,8 @@ STATIC NT_BOOTVID_EXT *gBootVid;
 STATIC UINT32 *gPde;
 STATIC EFI_STATUS NewPage (UINT32 **Out)
 {
-  EFI_PHYSICAL_ADDRESS T = LOW_LIMIT - 1;
-  if (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiRuntimeServicesData, 1, &T))) return EFI_OUT_OF_RESOURCES;
+  EFI_PHYSICAL_ADDRESS T;
+  if (EFI_ERROR (LowAllocate (EfiRuntimeServicesData, 1, &T))) return EFI_OUT_OF_RESOURCES;
   SetMem ((VOID *)(UINTN)T, 4096, 0); *Out = (UINT32 *)(UINTN)T; return EFI_SUCCESS;
 }
 STATIC UINT32 gMapAttr = L2_PAGE_NORMAL;
@@ -462,7 +638,29 @@ STATIC BOOLEAN IsExynos5420 (VOID)                          /* Galaxy Note Pro 1
   __asm__ volatile ("mrc p15,0,%0,c0,c0,0" : "=r"(Midr));
   return Midr == 0x412FC0F3u;
 }
-STATIC BOOLEAN IsVirt (VOID) { return !IsQsd8250 () && !IsExynos5420 (); }
+STATIC BOOLEAN IsSurfaceRt (VOID) { return AsciiStrCmp (gBoard, "microsoft,surface-rt") == 0; }      /* Tegra 3. Not by the processor: others have a Cortex-A9 too */
+STATIC BOOLEAN IsVirt (VOID) { return !IsQsd8250 () && !IsExynos5420 () && !IsSurfaceRt (); }
+
+#define L1_SECT_ALIAS ((1u<<12)|(3u<<10)|(1u<<3)|(1u<<2)|2u)
+/* The window of a machine with high RAM only, in the firmware's page table: nothing of a Tegra 3 is at these addresses, nor of QEMU's virt with
+ * the PCI window left alone (HIGHRAM below). Domain and security bit are those the firmware uses for the RAM itself. */
+STATIC EFI_STATUS MapWindow (VOID)
+{
+  UINT32 Ttbcr, Ttbr, Pat, *L1;
+  __asm__ volatile ("mrc p15,0,%0,c2,c0,2\n mrc p15,0,%1,c2,c0,0" : "=r"(Ttbcr), "=r"(Ttbr));
+  if (Ttbcr & 0x80000007u) { Print (L"page table format of the firmware not supported (TTBCR 0x%x)\n", Ttbcr); return EFI_UNSUPPORTED; }
+  L1 = (UINT32 *)(UINTN)(Ttbr & ~0x3FFFu);
+  for (UINT32 i = 0; i < HIGH_SIZE >> 20; i++) {
+    Pat = L1[(HIGH_RAM >> 20) + i];
+    if ((Pat & 3) == 0) continue;                            /* no RAM */
+    Pat = (Pat & 3) == 1 ? (Pat & 0x1E0) | ((Pat & 8) << 16) : Pat & 0x801E0;
+    L1[(HIGH_VA >> 20) + i] = (HIGH_RAM + (i << 20)) | Pat | L1_SECT_ALIAS;
+    __asm__ volatile ("mcr p15,0,%0,c7,c10,1" :: "r"(&L1[(HIGH_VA >> 20) + i]) : "memory");
+  }
+  __asm__ volatile ("dsb sy\n mcr p15,0,%0,c8,c7,0\n dsb sy\n isb" :: "r"(0) : "memory");
+  gBias = HIGH_RAM - HIGH_VA;
+  return EFI_SUCCESS;
+}
 
 /* What the kernel and the HAL may use of a descriptor as ordinary memory */
 STATIC BOOLEAN IsRam (EFI_MEMORY_DESCRIPTOR *E)
@@ -486,8 +684,8 @@ STATIC EFI_STATUS MapOne (UINT32 Va, UINT32 Pa)
 
 STATIC EFI_STATUS BuildPageTables (VOID)
 {
-  EFI_PHYSICAL_ADDRESS A = LOW_LIMIT - 1;
-  if (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiRuntimeServicesData, 8, &A))) return EFI_OUT_OF_RESOURCES;
+  EFI_PHYSICAL_ADDRESS A;
+  if (EFI_ERROR (LowAllocate (EfiRuntimeServicesData, 8, &A))) return EFI_OUT_OF_RESOURCES;
   UINT32 P = ((UINT32)A + 0x3FFF) & ~0x3FFFu;                 /* L1 is 16 KB, 16 KB aligned */
   gL1 = (UINT32 *)(UINTN)P; SetMem (gL1, 0x4000, 0);
   /* devices: only GIC/UART/RTC/virtio (0x08000000..0x0BFFFFFF). Everything below stays unmapped so that NULL
@@ -505,9 +703,9 @@ STATIC EFI_STATUS BuildPageTables (VOID)
         EFI_MEMORY_DESCRIPTOR *E = (EFI_MEMORY_DESCRIPTOR *)P;
         UINT64 End = E->PhysicalStart + E->NumberOfPages * 4096;
         if (!IsRam (E)) continue;
-        if (E->PhysicalStart >= LOW_LIMIT) continue;
-        if (End > LOW_LIMIT) End = LOW_LIMIT;
-        for (UINT32 i = (UINT32)(E->PhysicalStart >> 20); i < (UINT32)((End + 0xFFFFF) >> 20); i++) gL1[i] = (i << 20) | L1_SECT_NORMAL;
+        if (E->PhysicalStart >= PhysLimit () || (gBias && E->PhysicalStart < HIGH_RAM)) continue;
+        if (End > PhysLimit ()) End = PhysLimit ();
+        for (UINT32 i = (UINT32)(E->PhysicalStart >> 20); i < (UINT32)((End + 0xFFFFF) >> 20); i++) gL1[i - (gBias >> 20)] = (i << 20) | L1_SECT_NORMAL;
       }
     }
     if (M) FreePool (M);
@@ -550,6 +748,13 @@ STATIC VOID FlushDataCaches (VOID)
         __asm__ volatile ("mcr p15,0,%0,c7,c14,2" :: "r"((w << WayShift) | (st << Line) | (l << 1)) : "memory");   /* DCCISW */
   }
   __asm__ volatile ("mcr p15,2,%0,c0,c0,0\n dsb sy\n isb" :: "r"(0) : "memory");
+  if (IsSurfaceRt () && (*(volatile UINT32 *)0x50043100u & 1)) { /* the L2 cache is not the processor's: PL310, if the firmware uses it */
+    *(volatile UINT32 *)0x500437FCu = 0xFF;                    /* clean and invalidate all 8 ways */
+    __asm__ volatile ("dsb sy" ::: "memory");
+    while (*(volatile UINT32 *)0x500437FCu & 0xFF) { }
+    *(volatile UINT32 *)0x50043730u = 0;                       /* drain */
+    __asm__ volatile ("dsb sy" ::: "memory");
+  }
 }
 
 /* Memory types. Mm keeps software bits in TEX, so TEX remap has to be on: C B = 00 strongly ordered, 01 Device, 10 Normal not
@@ -580,7 +785,7 @@ STATIC VOID InstallPageTables (UINT32 Entry, VOID *Block)
   FlushDataCaches ();
   SetMemoryTypes (); FlushDataCaches ();
   __asm__ volatile ("mcr p15,0,%0,c7,c5,0\n dsb\n isb" :: "r"(0) : "memory");
-  ((VOID (*)(UINT32, UINT32, VOID *, VOID *))(UINTN)gSwitch) ((UINT32)(UINTN)gL1 | 0x4A, Entry, Block, gSwitch + SWITCH_PAGES * 4096);
+  ((VOID (*)(UINT32, UINT32, VOID *, VOID *))(UINTN)gSwitch) ((UINT32)(UINTN)gL1 | (IsSurfaceRt () ? 0x48 : 0x4A), Entry, Block, gSwitch + SWITCH_PAGES * 4096);
 }
 
 /* ---- memory descriptors (replaces INT 15h/E820) ---- */
@@ -597,11 +802,35 @@ STATIC NT_MEM_TYPE MapType (UINT32 T)
   }
 }
 
+/* The screen's memory, when it is RAM: U-Boot counts it as its own boot services memory, which is free once the system runs.
+   The display goes on reading it, so it is no memory of the system's. */
+STATIC UINT32 gFbPage, gFbEnd;
+STATIC VOID FindFrameBuffer (VOID)
+{
+  EFI_GRAPHICS_OUTPUT_PROTOCOL *G;
+  if (EFI_ERROR (gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&G)) || G->Mode->FrameBufferBase == 0) return;
+  UINT32 Size = G->Mode->Info->PixelsPerScanLine * 4 * G->Mode->Info->VerticalResolution;
+  if (G->Mode->FrameBufferSize > Size) Size = (UINT32)G->Mode->FrameBufferSize;
+  gFbPage = (UINT32)(G->Mode->FrameBufferBase >> 12); gFbEnd = (UINT32)((G->Mode->FrameBufferBase + Size + 0xFFF) >> 12);
+}
+
+STATIC BOOLEAN AddMemory (LE *Head, NT_MDL *Pool, UINTN PoolMax, UINTN *Used, UINT32 Type, UINT32 Base, UINT32 End)
+{
+  NT_MDL *Last = *Used ? &Pool[*Used - 1] : NULL;
+  if (Base >= End) return TRUE;
+  if (Last && Last->MemoryType == Type && Last->BasePage + Last->PageCount == Base) { Last->PageCount += End - Base; return TRUE; }
+  if (*Used >= PoolMax) return FALSE;
+  NT_MDL *M = &Pool[(*Used)++];
+  M->MemoryType = Type; M->BasePage = Base; M->PageCount = End - Base;
+  LeInsertTail (Head, &M->ListEntry);
+  return TRUE;
+}
+
 /* Called right before ExitBootServices: the descriptors are pool-allocated up front so that
  * the memory map is not modified between GetMemoryMap and ExitBootServices. */
 STATIC EFI_STATUS BuildMemory (LE *Head, NT_MDL *Pool, UINTN PoolMax, UINTN *MapKey)
 {
-  UINTN Sz = 0, Key, Ds; UINT32 Ver; EFI_MEMORY_DESCRIPTOR *Map, *D; NT_MDL *Last = NULL; UINTN n = 0;
+  UINTN Sz = 0, Key, Ds; UINT32 Ver; EFI_MEMORY_DESCRIPTOR *Map, *D; UINTN n = 0;
   gBS->GetMemoryMap (&Sz, NULL, &Key, &Ds, &Ver);
   Sz += 8 * Ds; Map = LowPages (EFI_SIZE_TO_PAGES (Sz));
   if (Map == NULL) return EFI_OUT_OF_RESOURCES;
@@ -610,12 +839,11 @@ STATIC EFI_STATUS BuildMemory (LE *Head, NT_MDL *Pool, UINTN PoolMax, UINTN *Map
   if (EFI_ERROR (S)) return S;
   LeInit (Head);
   for (D = Map; (UINT8 *)D < (UINT8 *)Map + Got; D = (VOID *)((UINT8 *)D + Ds)) {
-    UINT32 T = MapType (D->Type), B = (UINT32)(D->PhysicalStart >> 12);
-    if (Last && Last->MemoryType == T && Last->BasePage + Last->PageCount == B) { Last->PageCount += (UINT32)D->NumberOfPages; continue; }
-    if (n >= PoolMax) return EFI_BUFFER_TOO_SMALL;
-    NT_MDL *M = &Pool[n++];
-    M->MemoryType = T; M->BasePage = B; M->PageCount = (UINT32)D->NumberOfPages;
-    LeInsertTail (Head, &M->ListEntry); Last = M;
+    UINT32 T = MapType (D->Type), B = (UINT32)(D->PhysicalStart >> 12), E = B + (UINT32)D->NumberOfPages;
+    if (gBias && D->PhysicalStart < HIGH_RAM) continue;        /* HIGHRAM test: not there */
+    UINT32 F = MIN (MAX (gFbPage, B), E), L = MIN (MAX (gFbEnd, F), E);      /* the part of it that is the screen's */
+    if (!AddMemory (Head, Pool, PoolMax, &n, T, B, F) || !AddMemory (Head, Pool, PoolMax, &n, LoaderFirmwarePermanent, F, L) ||
+        !AddMemory (Head, Pool, PoolMax, &n, T, L, E)) return EFI_BUFFER_TOO_SMALL;
   }
   *MapKey = Key;
   return EFI_SUCCESS;
@@ -698,18 +926,31 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
       while (gWaitForDebugger) { __asm__ volatile ("yield"); }
     } }
 
+  FindBoard ();
+  UINT32 At;
+  { EFI_FILE_PROTOCOL *F;                                    /* \\HIGHRAM, \\RAMDISK on the boot volume: do in QEMU (2 GB of RAM) what a Surface RT needs */
+    if (IsSurfaceRt () || !EFI_ERROR (gRoot->Open (gRoot, &F, L"\\HIGHRAM", EFI_FILE_MODE_READ, 0))) {
+      EFI_STATUS Ws = MapWindow (); if (EFI_ERROR (Ws)) return Ws;
+      Print (L"RAM at 0x%08x is seen at 0x%08x\n", HIGH_RAM, HIGH_VA);
+    }
+    At = RamDiskAddress (Li);
+    if (At != 0 || IsSurfaceRt () || !EFI_ERROR (gRoot->Open (gRoot, &F, L"\\RAMDISK", EFI_FILE_MODE_READ, 0))) {
+      EFI_STATUS Rs = At != 0 ? UseRamDisk (At) : LoadRamDisk (Li->DeviceHandle);
+      if (EFI_ERROR (Rs)) { Print (L"RAM disk: %r\n", Rs); if (IsSurfaceRt ()) { gBS->Stall (10000000); return Rs; } }
+    } }
+
   NT_LPB *B = AllocateZeroPool (sizeof *B);
   B->Magic = LPB_MAGIC;
   LeInit (&B->LoadOrderListHead); LeInit (&B->BootDriverListHead);
 
   Print (L"disks:\n");
-  LE *Disks = AllocateZeroPool (sizeof (LE)); BuildArcDisks (Disks); B->ArcDiskInformation = Disks;
+  LE *Disks = AllocateZeroPool (sizeof (LE)); if (At != 0) AddRamDisk (Disks); else BuildArcDisks (Disks); B->ArcDiskInformation = Disks;
 
   Print (L"video:\n");
   NT_BOOTVID_EXT *Ext = AllocateZeroPool (sizeof *Ext); InitBootVideo (Ext); gBootVid = Ext;
   {
     /* real LOADER_PARAMETER_EXTENSION (arc.h), 32-bit ARM layout: Size, Profile(16), Major, Minor, ..., FirmwareDescriptorListHead */
-    UINT32 *X = AllocateZeroPool (128);
+    UINT32 *X = AllocateZeroPool (160);
     X[0] = 72; X[5] = 5; X[6] = 2;
     X[19] = 0x46504F47; X[20] = Ext->FbBase; X[21] = Ext->Width; X[22] = Ext->Height; X[23] = Ext->Stride;   /* 'GOPF': UEFI GOP framebuffer for uefifb.sys */
     {
@@ -723,6 +964,9 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
       VOID *Rsdp = NULL;
       if (EFI_ERROR (EfiGetSystemConfigurationTable (&gEfiAcpi20TableGuid, &Rsdp))) EfiGetSystemConfigurationTable (&gEfiAcpi10TableGuid, &Rsdp);
       if (Rsdp == NULL && IsVirt ()) Rsdp = QemuAcpiTables ();
+      if (Rsdp == NULL) Rsdp = BoardAcpiTables ();         /* the firmware has none: ours for this board, if there are any */
+      EFI_FILE_PROTOCOL *F;
+      if (!EFI_ERROR (gRoot->Open (gRoot, &F, L"\\NOACPI", EFI_FILE_MODE_READ, 0))) Rsdp = NULL;
       if (Rsdp != NULL) { X[24] = 0x49504341; X[25] = (UINT32)(UINTN)Rsdp; }
       Print (L"  ACPI: RSDP at 0x%08x\n", X[25]);
     }
@@ -735,6 +979,9 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
         X[26] = 0x454D4954; X[27] = ((Days * 24 + T.Hour) * 60 + T.Minute) * 60 + T.Second;
       }
     }
+    if (gBias) { X[28] = 0x53414942; X[29] = gBias; }        /* 'BIAS': physical - virtual of what the loader hands over */
+    if (gBoardSize) { CHAR8 *Name = LowPool (sizeof gBoard); if (Name) { CopyMem (Name, gBoard, sizeof gBoard); X[32] = 0x44524F42; X[33] = (UINT32)(UINTN)Name; } }     /* 'BORD': name of the board */
+    if (gRamDisk.Sectors) { X[30] = 0x4B445352; X[31] = (UINT32)(UINTN)RamDiskCopy (); }     /* 'RSDK' */
     ((LE *)&X[16])->Flink = (LE *)&X[16]; ((LE *)&X[16])->Blink = (LE *)&X[16];
     B->Extension = X;
   }
@@ -754,8 +1001,8 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
   CHAR16 HalPath[192]; UnicodeSPrint (HalPath, sizeof HalPath, L"%s\\HAL.DLL", Sys32); Fixed[1] = HalPath;
   for (UINTN i = 0; i < 2; i++) {
     if (i == 1 && !IsVirt ()) {                      /* the machine's HAL, under the name everything imports */
-      CHAR16 Own[192]; UnicodeSPrint (Own, sizeof Own, L"%s\\%s", Sys32, IsQsd8250 () ? L"HALQSD.DLL" : L"HALEXY.DLL");
-      Print (L"  %s: %s\n", IsQsd8250 () ? L"Qualcomm QSD8250" : L"Samsung Exynos 5420", Own);
+      CHAR16 Own[192]; UnicodeSPrint (Own, sizeof Own, L"%s\\%s", Sys32, IsQsd8250 () ? L"HALQSD.DLL" : IsSurfaceRt () ? L"HALTEG.DLL" : L"HALEXY.DLL");
+      Print (L"  %s: %s\n", IsQsd8250 () ? L"Qualcomm QSD8250" : IsSurfaceRt () ? L"Microsoft Surface RT (Tegra 3)" : L"Samsung Exynos 5420", Own);
       S = ReadFile (Own, &Buf, &Size);
     } else S = ReadFile ((CHAR16 *)Fixed[i], &Buf, &Size);
     if (EFI_ERROR (S)) { Print (L"  %s: %r\n", Fixed[i], S); return S; }
@@ -822,9 +1069,9 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
       if (EFI_ERROR (ReadFile (Tmp, &Fb[k], &Fs[k]))) { Fb[k] = NULL; Fs[k] = 0; }
       Tot += (Fs[k] + 15) & ~15u;
     }
-    EFI_PHYSICAL_ADDRESS NA = LOW_LIMIT - 1;
-    if (Tot && !EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiPalCode, (Tot + 4095) >> 12, &NA))) {
-      UINT8 *P = (UINT8 *)(UINTN)NA; SetMem (P, ((Tot + 4095) >> 12) << 12, 0);
+    EFI_PHYSICAL_ADDRESS NA;
+    if (Tot && !EFI_ERROR (LowAllocate (EfiPalCode, (Tot + 4095) >> 12, &NA))) {
+      UINT8 *P = (UINT8 *)(UINTN)((UINT32)NA - gBias); SetMem (P, ((Tot + 4095) >> 12) << 12, 0);
       VOID **Dst[3] = { &Nls->Ansi, &Nls->Oem, &Nls->UnicodeCase }; UINT32 *Ln[3] = { &Nls->AnsiLen, &Nls->OemLen, &Nls->CaseLen };
       for (UINTN k = 0; k < 3; k++) { if (Fb[k]) CopyMem (P, Fb[k], Fs[k]); *Dst[k] = P; *Ln[k] = (UINT32)Fs[k]; P += (Fs[k] + 15) & ~15u; }
     }
@@ -835,12 +1082,13 @@ EFI_STATUS EFIAPI UefiMain (EFI_HANDLE Image, EFI_SYSTEM_TABLE *St)
   B->NtBootPathName = Dup2 (NtPath, AsciiStrLen (NtPath) + 1); AsciiStrCatS (B->NtBootPathName, AsciiStrLen (NtPath) + 2, "\\");
   B->NtHalPathName = Dup ("\\"); B->LoadOptions = Opts;
 
-  { EFI_PHYSICAL_ADDRESS A = LOW_LIMIT - 1;                    /* loader code: the firmware may map data pages no-execute */
-    S = gBS->AllocatePages (AllocateMaxAddress, EfiLoaderCode, SWITCH_PAGES, &A); if (EFI_ERROR (S)) return S;
-    gSwitch = (UINT8 *)(UINTN)A; }
+  { EFI_PHYSICAL_ADDRESS A;                                    /* loader code: the firmware may map data pages no-execute */
+    S = LowAllocate (EfiLoaderCode, SWITCH_PAGES, &A); if (EFI_ERROR (S)) return S;
+    gSwitch = (UINT8 *)(UINTN)((UINT32)A - gBias); }
   S = BuildPageTables (); if (EFI_ERROR (S)) { Print (L"page tables: %r\n", S); return S; }
   Print (L"page tables: L1 @0x%08x, %u image mappings\n", (UINT32)(UINTN)gL1, (UINT32)gMapCount);
   Print (L"handoff: ExitBootServices, jumping to kernel (entry 0x%08x, LoaderBlock 0x%08x)...\n", K->EntryPoint, (UINT32)(UINTN)B);
+  FindFrameBuffer ();
   UINTN PoolMax = 256, Key;
   NT_MDL *Pool = AllocateZeroPool (PoolMax * sizeof (NT_MDL));
   S = BuildMemory (&B->MemoryDescriptorListHead, Pool, PoolMax, &Key);
